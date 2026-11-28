@@ -1,26 +1,27 @@
 # Code Map 基础架构
 
-Code Map 从用户指定的方法入口追踪调用关系，由 AI 阅读各个方法的完整源码并拆分逻辑步骤，再结合静态分析得到的调用关系生成交互式代码地图。一个逻辑步骤可以包含零个、一个或多个方法调用。
+Code Map 用于将项目真实代码转化为面向阅读者的交互式代码地图：底层通过静态索引构建全项目“方法底图”，再由 AI 在底图上圈定业务链路范围、按需阅读方法完整源码并拆解业务逻辑步骤，最后组装为交互式前端页面。所有确定性的索引、切片与缓存设计均服务于**减少 AI 搜索与重复分析的 Token 开销**。
 
-## 技术栈
+## 技术栈与运行模式
 
-- `engine/` 是独立的 Node.js + TypeScript 工程，采用 ESM。类型检查和编译使用 TypeScript，编译产物位于 `engine/dist/`。
-- Java 语义分析使用 scip-java。JDK Tree API（`com.sun.source`）识别真实的调用表达式，两部分结果按源码位置匹配。Node.js 通过子进程运行独立的 JDK 工具。
-- 调用关系由 TypeScript 基于内存数据和 SQLite 查询处理，SQLite 负责本地持久化。
-- AI 能力封装在独立模块中，模型和 SDK 待定。未来各语言独立实现分析，并向核心引擎提供统一的结果。
-- `code-map-template/` 保留现有 Vite + JavaScript 交互式地图前端。
+- **`engine/`**：独立的 Node.js（`>= 24.0.0`）+ TypeScript（ESM）工程，编译产物位于 `engine/dist/`。
+- **Java 静态提取**：使用 `scip-java` 产出的二进制 `index.scip`，通过官方 `@scip-code/scip` 与 `@bufbuild/protobuf` 直接在 Node.js 内解码并结合源码提取项目自有真实方法、调用边与接口实现边，无需自写 JDK AST 子进程或引入额外语法树依赖。
+- **本地存储与缓存**：使用 Node.js 24 内置 `node:sqlite`（`DatabaseSync`），零 C++ 原生编译依赖。默认落库于被分析项目的 `.code-map/graph.sqlite`（自动生成 `.code-map/.gitignore` 防止污染目标仓库 Git 状态）。静态底图支持单事务原子全量重建，AI 单方法加工结果通过内容指纹 `digest` 独立持久缓存复用。
+- **`Core + CLI` 双模兼容架构**：
+  - **订阅账号 / 宿主 Agent 模式（优先）**：宿主 AI（如 Antigravity、Codex、Claude Code）通过调用 `engine` 的标准 JSON CLI 子命令查询方法底图、按需拉取未缓存方法源码并写回解释结果。
+  - **API 独立运行模式（可扩展）**：外部调度器可直接 `import` `engine` 核心模块并对接大模型 SDK，100% 复用同一套存储与数据模型。
+- **`code-map-template/`**：现有 Vite + JavaScript 交互式代码地图前端模板。
 
 ## 引擎目录职责
 
 | 路径 | 职责 |
 | --- | --- |
-| `engine/src/app/` | 协调项目索引、入口遍历、AI 分析、缓存和地图输出。 |
-| `engine/src/analyzers/java/` | 分析 Java 项目，融合 SCIP 语义符号和 JDK AST 识别的调用表达式。 |
-| `engine/tools/java-ast/` | 存放由 Node.js 子进程调用的 JDK Tree API 语法提取工具。 |
-| `engine/src/graph/` | 查询调用关系、从入口遍历，以及处理静态分析得到的实现候选。 |
-| `engine/src/explain/` | 让 AI 阅读单个方法的完整源码，拆分并解释方法的逻辑步骤。 |
-| `engine/src/storage/` | 统一处理 SQLite 读写和本地持久化。 |
-| `engine/src/map/` | 将静态分析事实与 AI 解释组装成交互式地图所需的数据。 |
-| `engine/src/contracts/` | 预留给跨模块共享类型，具体契约待定。 |
+| `engine/src/contracts/` | 跨模块共享的核心图节点、连接边与数据契约（`method-graph.ts`）。 |
+| `engine/src/analyzers/java/` | 读取二进制 `index.scip` 与项目源码，过滤合成符号与无关第三方实现，提取真实方法底图并计算内容指纹 `digest`（`scip-extractor.ts`）。 |
+| `engine/src/storage/` | 基于 `node:sqlite` 管理静态底图表全量刷新与 AI 解释缓存持久化（`sqlite-store.ts`）。 |
+| `engine/src/graph/` | 面向 AI 导航的方法查找、上下游及接口穿透子图查询、带 `digest` 过期核验的方法源码切片（`query-service.ts`）。 |
+| `engine/src/explain/` | 预留给单方法 AI 逻辑步骤加工读写与校验。 |
+| `engine/src/map/` | 预留给将圈定的方法子图与 AI 解释缓存动态装配为前端可渲染数据。 |
+| `engine/src/app/` | 暴露标准 JSON CLI 入口（`rebuild` / `find` / `subgraph` / `source`）及模块导出（`index.ts`）。 |
 
-在 `engine/` 下依次运行 `npm ci`、`npm run typecheck` 和 `npm run build`。引擎与前端的基础验证均使用 Node.js 24.18.0。
+在 `engine/` 下使用 Node.js `24.18.0` 依次运行 `npm ci`、`npm run typecheck`、`npm run build` 和 `npm test` 完成验证。

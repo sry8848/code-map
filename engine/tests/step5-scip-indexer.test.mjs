@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  generateScipIndex,
+  getLanguageAnalyzer,
+  resolveDefaultScipPath,
+  runCli,
+} from "../dist/app/index.js";
+
+test("Step 5 multi-language registry: rejects unsupported language cleanly", () => {
+  assert.throws(
+    () => getLanguageAnalyzer("python"),
+    /Unsupported language "python"\. Supported languages: java/,
+  );
+
+  const tempDir = mkdtempSync(join(tmpdir(), "codemap-lang-err-"));
+  try {
+    const errLogs = [];
+    const exitCode = runCli(["rebuild", "--project", tempDir, "--lang", "python"], {
+      stderr: (s) => errLogs.push(s),
+    });
+    assert.equal(exitCode, 1);
+    assert.match(errLogs[0], /Unsupported language "python"/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Step 5 indexer error handling: creates .code-map/.gitignore and surfaces command failure", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "codemap-idx-err-"));
+  try {
+    const scipPath = resolveDefaultScipPath(tempDir);
+    assert.throws(
+      () =>
+        generateScipIndex("java", tempDir, scipPath, {
+          command: "nonexistent-scip-indexer-cmd-xyz",
+        }),
+      /nonexistent-scip-indexer-cmd-xyz/,
+    );
+    assert.equal(readFileSync(join(tempDir, ".code-map", ".gitignore"), "utf8"), "*\n");
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Step 5 real Maven -> scip-java -> SQLite end-to-end (rebuild without --scip)", () => {
+  // 故意包含空格与中文字符，验证 Windows 子进程路径转义与 SCIP 编码兼容性
+  const projectDir = mkdtempSync(join(tmpdir(), "codemap 中文 maven "));
+  try {
+    writeFileSync(
+      join(projectDir, "pom.xml"),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>mini-order</artifactId>
+  <version>1.0.0</version>
+  <properties>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <maven.compiler.source>17</maven.compiler.source>
+    <maven.compiler.target>17</maven.compiler.target>
+  </properties>
+</project>
+`,
+      "utf8",
+    );
+
+    const pkgDir = join(projectDir, "src", "main", "java", "com", "example", "order");
+    mkdirSync(pkgDir, { recursive: true });
+
+    writeFileSync(
+      join(pkgDir, "OrderService.java"),
+      `package com.example.order;
+
+public interface OrderService {
+  String placeOrder(String item);
+}
+`,
+      "utf8",
+    );
+
+    writeFileSync(
+      join(pkgDir, "OrderServiceImpl.java"),
+      `package com.example.order;
+
+public class OrderServiceImpl implements OrderService {
+  @Override
+  public String placeOrder(String item) {
+    return normalizeItem(item);
+  }
+
+  private String normalizeItem(String item) {
+    return item.trim();
+  }
+}
+`,
+      "utf8",
+    );
+
+    writeFileSync(
+      join(pkgDir, "OrderController.java"),
+      `package com.example.order;
+
+public class OrderController {
+  private final OrderService orderService;
+
+  public OrderController(OrderService orderService) {
+    this.orderService = orderService;
+  }
+
+  public String create(String item) {
+    return orderService.placeOrder(item);
+  }
+}
+`,
+      "utf8",
+    );
+
+    // 1. 直接运行 rebuild（不传 --scip），验证自动生成 .code-map/index.scip 并建库
+    const outLogs = [];
+    const errLogs = [];
+    const rebuildCode = runCli(["rebuild", "--project", projectDir], {
+      stdout: (s) => outLogs.push(s),
+      stderr: (s) => errLogs.push(s),
+    });
+    assert.equal(rebuildCode, 0, `rebuild failed: ${errLogs.join("\n")}`);
+
+    const rebuildRes = JSON.parse(outLogs.join("\n"));
+    assert.equal(rebuildRes.language, "java");
+    assert.equal(rebuildRes.generatedScip, true);
+    assert.equal(existsSync(join(projectDir, ".code-map", "index.scip")), true);
+    assert.equal(existsSync(join(projectDir, ".code-map", "graph.sqlite")), true);
+    assert.equal(readFileSync(join(projectDir, ".code-map", ".gitignore"), "utf8"), "*\n");
+    // OrderService#placeOrder, OrderServiceImpl#<init> (隐式构造器会被过滤), OrderServiceImpl#placeOrder, OrderServiceImpl#normalizeItem, OrderController#<init>, OrderController#create
+    assert.equal(rebuildRes.stats.methods, 5);
+    assert.equal(rebuildRes.stats.implEdges, 1);
+    assert.equal(rebuildRes.stats.callEdges, 2);
+
+    // 2. 验证从 Controller 穿透接口到 ServiceImpl 再到内部私有方法的完整子图
+    outLogs.length = 0;
+    const subCode = runCli(
+      [
+        "subgraph",
+        "--project",
+        projectDir,
+        "--method",
+        "OrderController#create",
+        "--depth",
+        "3",
+      ],
+      { stdout: (s) => outLogs.push(s), stderr: (s) => errLogs.push(s) },
+    );
+    assert.equal(subCode, 0, `subgraph failed: ${errLogs.join("\n")}`);
+    const subRes = JSON.parse(outLogs.join("\n"));
+    const methodNames = subRes.methods.map((m) => `${m.filePath}:${m.name}`).sort();
+    assert.deepEqual(methodNames, [
+      "src/main/java/com/example/order/OrderController.java:create",
+      "src/main/java/com/example/order/OrderService.java:placeOrder",
+      "src/main/java/com/example/order/OrderServiceImpl.java:normalizeItem",
+      "src/main/java/com/example/order/OrderServiceImpl.java:placeOrder",
+    ]);
+    assert.equal(subRes.implEdges.length, 1);
+
+    // 3. 验证源码切片新鲜度
+    outLogs.length = 0;
+    const srcCode = runCli(
+      ["source", "--project", projectDir, "--method", "OrderController#create"],
+      { stdout: (s) => outLogs.push(s), stderr: (s) => errLogs.push(s) },
+    );
+    assert.equal(srcCode, 0);
+    const srcRes = JSON.parse(outLogs.join("\n"));
+    assert.equal(srcRes[0].stale, false);
+    assert.match(srcRes[0].numberedSource, /return orderService\.placeOrder\(item\);/);
+  } finally {
+    rmSync(projectDir, { recursive: true, force: true });
+  }
+});

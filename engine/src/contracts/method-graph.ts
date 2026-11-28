@@ -8,28 +8,11 @@ export interface SourceRange {
   endCol: number;
 }
 
-export type JavaTypeKind = "class" | "interface" | "enum" | "record" | "annotation";
-
 /**
- * 类型概览节点（对应 SQLite `types` 表，供 AI 全局鸟瞰目录、路由前缀与拦截器配置）。
- */
-export interface TypeNode {
-  typeId: string;
-  filePath: string;
-  name: string;
-  kind: JavaTypeKind;
-  header: string;
-  supertypes: string[];
-  startLine: number;
-  endLine: number;
-}
-
-/**
- * 方法节点（对应 SQLite `methods` 表）。
+ * 项目真实源码方法节点（对应 SQLite `methods` 表）。
  */
 export interface MethodNode {
   methodId: string;
-  typeId: string | null;
   name: string;
   filePath: string;
   range: SourceRange;
@@ -54,20 +37,17 @@ export interface CallEdge {
 }
 
 /**
- * 接口实现或父类方法覆写边（对应 SQLite `impl_edges` 表）。
+ * 项目自有接口实现或父类方法覆写边（对应 SQLite `impl_edges` 表，两端均属于本项目 methods）。
  */
 export interface ImplEdge {
   baseMethodId: string;
   implMethodId: string;
-  /** true 表示基方法定义在本项目 methods 中；false 表示第三方框架基方法（如 IService#save） */
-  isProjectBase: boolean;
 }
 
 /**
  * 从单个 index.scip 提取出的完整静态方法底图。
  */
 export interface ExtractedMethodGraph {
-  types: TypeNode[];
   methods: MethodNode[];
   callEdges: CallEdge[];
   implEdges: ImplEdge[];

@@ -12,10 +12,8 @@ import type {
   CallEdge,
   ExtractedMethodGraph,
   ImplEdge,
-  JavaTypeKind,
   MethodNode,
   SourceRange,
-  TypeNode,
 } from "../../contracts/method-graph.js";
 
 export interface ExtractOptions {
@@ -142,18 +140,6 @@ function normalizeSymbol(symbol: string, filePath: string): string {
   return symbol.startsWith("local ") ? `local:${filePath}#${symbol}` : symbol;
 }
 
-function detectTypeKind(header: string): JavaTypeKind {
-  const declLine = header
-    .split(/\r?\n/)
-    .filter((l) => !l.trim().startsWith("@"))
-    .join(" ");
-  if (/@interface\b/.test(header)) return "annotation";
-  if (/\binterface\b/.test(declLine)) return "interface";
-  if (/\benum\b/.test(declLine)) return "enum";
-  if (/\brecord\b/.test(declLine)) return "record";
-  return "class";
-}
-
 function compareRanges(a: SourceRange, b: SourceRange): number {
   return (
     a.startLine - b.startLine ||
@@ -163,8 +149,13 @@ function compareRanges(a: SourceRange, b: SourceRange): number {
   );
 }
 
+function extractOwnerTypeSymbol(methodSymbol: string): string | null {
+  const hashIdx = methodSymbol.lastIndexOf("#");
+  return hashIdx === -1 ? null : methodSymbol.slice(0, hashIdx + 1);
+}
+
 /**
- * 从二进制 index.scip 与本地源码提取全项目静态方法底图（types / methods / callEdges / implEdges）。
+ * 从二进制 index.scip 与本地源码提取全项目静态方法底图（methods / callEdges / implEdges）。
  */
 export function extractMethodGraph(
   scipBytes: Uint8Array,
@@ -204,48 +195,14 @@ export function extractMethodGraph(
     validDocs.push({ relPath, doc });
   }
 
-  const typeMap = new Map<string, TypeNode>();
-  const typesByFile = new Map<string, Array<{ node: TypeNode; range: SourceRange }>>();
   const methodMap = new Map<string, MethodNode>();
   const rawMethodSources = new Map<string, string>();
 
-  // 第 1 遍：提取全部类型概览节点与真实源码方法节点
+  // 第 1 遍：提取全部真实源码方法节点（剔除 Lombok 合成方法与无源码默认构造器）
   for (const { relPath, doc } of validDocs) {
     const buf = sourceBuffers.get(relPath)!;
     const symInfoMap = new Map(doc.symbols.map((s) => [s.symbol, s]));
 
-    // 1a. 先提取本文件的类型节点（供方法绑定所属 typeId）
-    const fileTypes: Array<{ node: TypeNode; range: SourceRange }> = [];
-    for (const occ of doc.occurrences) {
-      if (!(occ.symbolRoles & SymbolRole.Definition) || !occ.symbol.endsWith("#")) continue;
-      const nameRange = readRange(occ.typedRange, occ.range);
-      const encRange = readRange(occ.typedEnclosingRange, occ.enclosingRange);
-      if (!nameRange || !encRange || !containsRange(encRange, nameRange)) continue;
-
-      const typeId = normalizeSymbol(occ.symbol, relPath);
-      const name = sliceSourceByRange(buf, nameRange).trim();
-      const symInfo = symInfoMap.get(occ.symbol);
-      const header = symInfo?.signatureDocumentation?.text?.trim() || name;
-      const supertypes = (symInfo?.relationships ?? []).map((r) =>
-        normalizeSymbol(r.symbol, relPath),
-      );
-
-      const node: TypeNode = {
-        typeId,
-        filePath: relPath,
-        name,
-        kind: detectTypeKind(header),
-        header,
-        supertypes,
-        startLine: encRange.startLine,
-        endLine: encRange.endLine,
-      };
-      typeMap.set(typeId, node);
-      fileTypes.push({ node, range: encRange });
-    }
-    typesByFile.set(relPath, fileTypes);
-
-    // 1b. 提取本文件的真实源码方法节点（剔除 Lombok 合成方法与无源码默认构造器）
     for (const occ of doc.occurrences) {
       if (!(occ.symbolRoles & SymbolRole.Definition) || !occ.symbol.endsWith(").")) continue;
       const nameRange = readRange(occ.typedRange, occ.range);
@@ -270,16 +227,6 @@ export function extractMethodGraph(
         continue;
       }
 
-      let enclosingType: { node: TypeNode; range: SourceRange } | undefined;
-      for (const candidate of fileTypes) {
-        if (
-          containsRange(candidate.range, encRange) &&
-          (!enclosingType || containsRange(enclosingType.range, candidate.range))
-        ) {
-          enclosingType = candidate;
-        }
-      }
-
       const methodId = normalizeSymbol(occ.symbol, relPath);
       const name = sliceSourceByRange(buf, nameRange).trim();
       const symInfo = symInfoMap.get(occ.symbol);
@@ -288,7 +235,6 @@ export function extractMethodGraph(
 
       methodMap.set(methodId, {
         methodId,
-        typeId: enclosingType?.node.typeId ?? null,
         name,
         filePath: relPath,
         range: encRange,
@@ -302,7 +248,23 @@ export function extractMethodGraph(
     }
   }
 
-  // 第 2 遍：收集方法实现/覆写关系，并归属方法体内的项目调用边
+  // 收集类型继承关系（subtype# -> Set<supertype#>），用于消除 scip-java 在接口与实现方法上双向重复记录的 isImplementation
+  const supertypesByType = new Map<string, Set<string>>();
+  for (const { relPath, doc } of validDocs) {
+    for (const sym of doc.symbols) {
+      if (!sym.symbol.endsWith("#") || sym.relationships.length === 0) continue;
+      const typeId = normalizeSymbol(sym.symbol, relPath);
+      const supers = supertypesByType.get(typeId) ?? new Set<string>();
+      for (const rel of sym.relationships) {
+        if (rel.symbol.endsWith("#")) {
+          supers.add(normalizeSymbol(rel.symbol, relPath));
+        }
+      }
+      supertypesByType.set(typeId, supers);
+    }
+  }
+
+  // 第 2 遍：仅收集方向为“基方法 -> 子类实现方法”且两端均属本项目的实现边，并归属项目内方法调用边
   const implEdgeMap = new Map<string, ImplEdge>();
   const bodyMethodsByFile = new Map<string, MethodNode[]>();
   for (const m of methodMap.values()) {
@@ -319,17 +281,47 @@ export function extractMethodGraph(
 
   for (const { relPath, doc } of validDocs) {
     for (const sym of doc.symbols) {
-      const implId = normalizeSymbol(sym.symbol, relPath);
-      if (!methodMap.has(implId)) continue;
+      const symId = normalizeSymbol(sym.symbol, relPath);
+      const symMethod = methodMap.get(symId);
+      if (!symMethod) continue;
+
       for (const rel of sym.relationships) {
         if (!rel.isImplementation || !rel.symbol.endsWith(").")) continue;
-        const baseId = normalizeSymbol(rel.symbol, relPath);
-        const key = `${baseId}\0${implId}`;
-        implEdgeMap.set(key, {
-          baseMethodId: baseId,
-          implMethodId: implId,
-          isProjectBase: methodMap.has(baseId),
-        });
+        const otherId = normalizeSymbol(rel.symbol, relPath);
+        const otherMethod = methodMap.get(otherId);
+        if (!otherMethod || otherId === symId) continue;
+
+        const symOwner = extractOwnerTypeSymbol(symId);
+        const otherOwner = extractOwnerTypeSymbol(otherId);
+        const symExtendsOther = Boolean(
+          symOwner && otherOwner && supertypesByType.get(symOwner)?.has(otherOwner),
+        );
+        const otherExtendsSym = Boolean(
+          symOwner && otherOwner && supertypesByType.get(otherOwner)?.has(symOwner),
+        );
+
+        let baseMethodId: string | null = null;
+        let implMethodId: string | null = null;
+        if (symExtendsOther && !otherExtendsSym) {
+          baseMethodId = otherId;
+          implMethodId = symId;
+        } else if (otherExtendsSym && !symExtendsOther) {
+          baseMethodId = symId;
+          implMethodId = otherId;
+        } else if (symMethod.hasBody && !otherMethod.hasBody) {
+          baseMethodId = otherId;
+          implMethodId = symId;
+        } else if (otherMethod.hasBody && !symMethod.hasBody) {
+          baseMethodId = symId;
+          implMethodId = otherId;
+        }
+
+        if (baseMethodId && implMethodId) {
+          implEdgeMap.set(`${baseMethodId}\0${implMethodId}`, {
+            baseMethodId,
+            implMethodId,
+          });
+        }
       }
     }
 
@@ -387,13 +379,6 @@ export function extractMethodGraph(
     method.digest = computeMethodDigest(rawSource, methodEdges);
   }
 
-  // 稳定排序全部输出列表，保证确定性
-  const types = [...typeMap.values()].sort(
-    (a, b) =>
-      a.filePath.localeCompare(b.filePath) ||
-      a.startLine - b.startLine ||
-      a.typeId.localeCompare(b.typeId),
-  );
   const methods = [...methodMap.values()].sort(
     (a, b) =>
       a.filePath.localeCompare(b.filePath) ||
@@ -411,5 +396,5 @@ export function extractMethodGraph(
   );
   const skippedMissingFiles = [...skippedMissing].sort();
 
-  return { types, methods, callEdges, implEdges, skippedMissingFiles };
+  return { methods, callEdges, implEdges, skippedMissingFiles };
 }
