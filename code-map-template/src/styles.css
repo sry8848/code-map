@@ -260,13 +260,6 @@ code {
   line-height: 1.6;
 }
 
-.file-path {
-  display: block;
-  margin-top: 7px;
-  color: #786219;
-  font-size: 12px;
-}
-
 .file-node {
   position: relative;
   z-index: 1;

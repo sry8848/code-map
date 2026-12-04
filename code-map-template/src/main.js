@@ -135,7 +135,7 @@ function renderDirectory(node, depth, methodsByFileId) {
 function renderFile(file, fileMethods) {
   const container = createElement('article', 'file-node');
   container.dataset.fileId = file.id;
-  container.append(renderNodeHeader('文件', file.name, file.description, file.path));
+  container.append(renderNodeHeader('文件', file.name, file.description));
 
   const methods = createElement('div', 'method-list');
   [...fileMethods]
@@ -269,7 +269,7 @@ function renderStep(method, step) {
   return container;
 }
 
-function renderNodeHeader(type, name, description, path = null) {
+function renderNodeHeader(type, name, description) {
   const header = createElement('header', 'node-header');
   const title = createElement('div', 'node-title-row');
   title.append(
@@ -278,7 +278,6 @@ function renderNodeHeader(type, name, description, path = null) {
   );
   header.append(title);
   if (description) header.append(createElement('p', 'node-description', description));
-  if (path) header.append(createElement('code', 'file-path', path));
   return header;
 }
 
