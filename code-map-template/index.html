@@ -9,8 +9,8 @@
   <body>
     <header class="page-header">
       <div class="intro-copy">
-        <h1>交互式代码地图模板</h1>
-        <p>这是可直接复制的页面壳；新建地图时替换标题、说明和 <code>map-data.js</code> 中的真实代码数据。</p>
+        <h1 id="map-title"></h1>
+        <p id="map-subtitle" hidden></p>
       </div>
 
       <div class="canvas-controls" role="group" aria-label="画布缩放控件">
@@ -27,6 +27,7 @@
         <li><span class="legend-line"></span>确定调用</li>
         <li><span class="legend-line legend-line--conditional"></span>条件调用</li>
         <li><span class="legend-line legend-line--error"></span>异常路径</li>
+        <li><span class="legend-line legend-line--bridge"></span>异步 / 框架解耦</li>
       </ul>
 
       <p class="usage-hint">点击方法展开详情，使用“查看入线 / 查看出线”聚焦当前已绘制的调用线；点击逻辑中的方法名可跳转到目标，点击箭头可反向追溯来源，按 Esc 返回跳转前的方法。所有已展开方法都会保留调用线；普通滚轮上下移动画布，Alt + 滚轮缩放。</p>

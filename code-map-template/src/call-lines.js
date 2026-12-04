@@ -9,7 +9,7 @@ const LANE_CLEARANCE = 6;
 const CORRIDOR_MARGIN = 20;
 const TARGET_PORT_MARGIN = 6;
 const TARGET_PORT_GAP = 6;
-const DEFAULT_DIRECTORY_GAP = 180;
+const DEFAULT_CORRIDOR_GAP = 160;
 
 export function clearCallLines(svg, root = null) {
   svg.querySelectorAll('[data-call-line], [data-call-arrow]')
@@ -48,237 +48,186 @@ export function applyCallLineFocus(svg, focus) {
  * @param {Array<object>} calls 当前所有已展开来源方法的调用关系。
  */
 export function drawCallLines(svg, root, calls) {
-  clearCallLines(svg);
-  if (calls.length === 0) {
-    resetDynamicLayout(root);
-    return;
-  }
+  clearCallLines(svg, root);
+  if (calls.length === 0) return;
 
-  prepareTargetHeights(root, calls);
-  const preliminaryLayout = layoutRoutes(measureRoutes(svg, root, calls));
-  applyCorridorSpacing(root, preliminaryLayout.corridors);
+  // 1. 确定每条线使用的目录走廊，并为目标标题预留端口高度。
+  const columns = [...root.querySelectorAll('[data-lane-column]')]
+    .sort((left, right) => left.getBoundingClientRect().left - right.getBoundingClientRect().left);
+  const columnIndexes = new Map(columns.map((column, index) => [column, index]));
+  const content = root.querySelector(':scope > .directory-children');
+  const corridors = columns.slice(0, -1).map((column, index) => ({
+    anchor: findCorridorOwner(column, columns[index + 1]),
+  }));
+  const outerRight = { anchor: content.lastElementChild, outer: true };
+  const routes = calls.map((call, index) => describeRoute(root, call, index, columnIndexes, corridors, outerRight));
+  const portGroups = groupBy(routes, (route) => `${route.call.targetMethodId}:${route.targetSide}`);
+  prepareTargetHeights(portGroups);
 
-  const finalLayout = layoutRoutes(measureRoutes(svg, root, calls));
-  const callElements = finalLayout.routes
-    .flatMap((route) => buildCallElements(svg, route));
-  svg.append(...callElements);
-}
+  // 2. 先数各条竖走廊需要的车道，再撑宽并重新读取画布上的真实坐标。
+  const preliminary = measureVerticalLanes(svg, content, routes, portGroups);
+  applyCorridorSpacing(root, preliminary.lanesByCorridor);
+  const { contentBottom, lanesByCorridor } = measureVerticalLanes(svg, content, routes, portGroups);
 
-function prepareTargetHeights(root, calls) {
-  root.querySelectorAll('[data-method-target]').forEach((title) => {
-    title.style.removeProperty('min-height');
-  });
-
-  const sideCounts = new Map();
-  calls.forEach((call) => {
-    const key = `${call.targetMethodId}:${call.targetSide}`;
-    sideCounts.set(key, (sideCounts.get(key) || 0) + 1);
-  });
-
-  const requiredByMethod = new Map();
-  sideCounts.forEach((count, key) => {
-    const methodId = key.slice(0, key.lastIndexOf(':'));
-    const requiredHeight = TARGET_PORT_MARGIN * 2 + (count - 1) * TARGET_PORT_GAP;
-    requiredByMethod.set(
-      methodId,
-      Math.max(requiredByMethod.get(methodId) || 0, requiredHeight),
-    );
-  });
-  requiredByMethod.forEach((height, methodId) => {
-    const method = findByData(root, 'methodId', methodId);
-    method?.querySelector('[data-method-target]')
-      ?.style.setProperty('min-height', `${height}px`);
-  });
-}
-
-function measureRoutes(svg, root, calls) {
-  const directories = [...root.querySelectorAll('.directory--child')]
-    .map((element) => ({
-      element,
-      id: element.dataset.directoryId,
-      rect: toSvgRect(svg, element.getBoundingClientRect()),
-    }))
-    .sort((left, right) => left.rect.left - right.rect.left)
-    .map((directory, index) => ({ ...directory, index }));
-
-  return calls.map((call) => {
-    const sourceMethod = findByData(root, 'methodId', call.sourceMethodId);
-    const targetMethod = findByData(root, 'methodId', call.targetMethodId);
-    const sourceCall = findByData(sourceMethod, 'callId', call.id);
-    const sourceStep = sourceCall?.closest('[data-step-id]');
-    const targetTitle = targetMethod?.querySelector('[data-method-target]');
-    const sourceDirectoryElement = sourceMethod?.closest('.directory--child');
-    const targetDirectoryElement = targetMethod?.closest('.directory--child');
-    const sourceDirectory = directories
-      .find((directory) => directory.element === sourceDirectoryElement);
-    const targetDirectory = directories
-      .find((directory) => directory.element === targetDirectoryElement);
-
-    if (
-      !sourceCall
-      || !sourceStep
-      || !targetTitle
-      || !sourceDirectory
-      || !targetDirectory
-    ) {
-      throw new Error(`调用 ${call.id} 找不到来源行、目标方法或目录`);
+  // 3. 用竖车道的最终 X 坐标划分底部横向车道，然后绘制 SVG。
+  const corridorX = new Map([...lanesByCorridor.keys()].map((corridor) => [
+    corridor,
+    toSvgRect(svg, corridor.anchor.getBoundingClientRect()).right + CORRIDOR_MARGIN,
+  ]));
+  for (const route of routes) {
+    const { sourceCorridor, targetCorridor, call } = route;
+    route.sourceLaneX = corridorX.get(sourceCorridor) + lanesByCorridor.get(sourceCorridor).get(call.id) * LANE_GAP;
+    if (targetCorridor) {
+      route.targetLaneX = corridorX.get(targetCorridor) + lanesByCorridor.get(targetCorridor).get(call.id) * LANE_GAP;
     }
+  }
+  const busLanes = assignIntervalLanes(routes.filter((route) => route.targetCorridor).map((route) => ({
+    id: route.call.id,
+    startY: route.sourceLaneX,
+    endY: route.targetLaneX,
+    sortHint: route.index,
+  })), LANE_CLEARANCE);
+  if (busLanes.size > 0) {
+    const laneCount = Math.max(...busLanes.values()) + 1;
+    root.style.setProperty('--route-bottom-gutter', `${corridorWidth(laneCount)}px`);
+  }
 
-    return {
-      call,
-      sourceStep,
-      sourceRect: toSvgRect(svg, sourceCall.getBoundingClientRect()),
-      targetRect: toSvgRect(svg, targetTitle.getBoundingClientRect()),
-      sourceDirectory,
-      targetDirectory,
-      corridor: selectCorridor(call, sourceDirectory, targetDirectory, directories),
-    };
-  });
+  svg.append(...routes.flatMap((route) => {
+    const busLane = busLanes.get(route.call.id);
+    const busY = busLane === undefined ? null : contentBottom + CORRIDOR_MARGIN + busLane * LANE_GAP;
+    return buildCallElements(svg, route, busY);
+  }));
 }
 
-function selectCorridor(call, sourceDirectory, targetDirectory, directories) {
-  if (call.targetSide !== 'left' && call.targetSide !== 'right') {
-    throw new Error(`调用 ${call.id} 的 targetSide 必须是 left 或 right`);
+/**
+ * 找到相邻泳道在最近公共分组中左侧的分支元素。
+ * 嵌套目录的走廊从整个分支的右边缘开始，否则竖线会压上父目录的边框。
+ */
+function findCorridorOwner(leftColumn, rightColumn) {
+  let branch = leftColumn;
+  while (!branch.parentElement.classList.contains('directory-children')
+    || !branch.parentElement.contains(rightColumn)) {
+    branch = branch.parentElement;
+  }
+  return branch;
+}
+
+/** 根据调用两端所在的列，为端口和竖走廊确定方向。 */
+function describeRoute(root, call, index, columnIndexes, corridors, outerRight) {
+  const sourceMethod = findByData(root, 'methodId', call.sourceMethodId);
+  const targetMethod = findByData(root, 'methodId', call.targetMethodId);
+  const sourceCall = findByData(sourceMethod, 'callId', call.id);
+  const sourceStep = sourceCall?.closest('[data-step-id]');
+  const targetTitle = targetMethod?.querySelector('[data-method-target]');
+  const sourceColumn = columnIndexes.get(sourceMethod?.closest('[data-lane-column]'));
+  const targetColumn = columnIndexes.get(targetMethod?.closest('[data-lane-column]'));
+  if (!sourceStep || !targetTitle || sourceColumn === undefined || targetColumn === undefined) {
+    throw new Error(`调用 ${call.id} 找不到来源行、目标方法或目录`);
   }
 
-  if (sourceDirectory === targetDirectory) {
-    const direction = call.targetSide === 'left' ? -1 : 1;
-    const neighbor = directories[sourceDirectory.index + direction];
-    if (!neighbor) {
-      return {
-        key: `outer:${call.targetSide}:${sourceDirectory.id}`,
-        kind: call.targetSide === 'left' ? 'outer-left' : 'outer-right',
-        directory: sourceDirectory,
-        sourceSide: call.targetSide,
-      };
-    }
-    const leftDirectory = direction < 0 ? neighbor : sourceDirectory;
-    const rightDirectory = direction < 0 ? sourceDirectory : neighbor;
-    return {
-      key: `between:${leftDirectory.id}:${rightDirectory.id}`,
-      kind: 'between',
-      leftDirectory,
-      rightDirectory,
-      sourceSide: call.targetSide,
-    };
-  }
-
-  if (Math.abs(sourceDirectory.index - targetDirectory.index) !== 1) {
-    throw new Error(`调用 ${call.id} 跨越非相邻目录，当前地图没有安全走廊`);
-  }
-  const targetIsLeft = targetDirectory.index < sourceDirectory.index;
-  const expectedTargetSide = targetIsLeft ? 'right' : 'left';
-  if (call.targetSide !== expectedTargetSide) {
-    throw new Error(
-      `调用 ${call.id} 的 targetSide=${call.targetSide} 没有面向目录间走廊`,
-    );
-  }
-  const leftDirectory = targetIsLeft ? targetDirectory : sourceDirectory;
-  const rightDirectory = targetIsLeft ? sourceDirectory : targetDirectory;
+  const sourceSide = targetColumn < sourceColumn ? 'left' : 'right';
+  const targetSide = targetColumn > sourceColumn ? 'left' : 'right';
+  const sourceCorridorIndex = sourceSide === 'left' ? sourceColumn - 1 : sourceColumn;
+  const targetCorridorIndex = targetSide === 'left' ? targetColumn - 1 : targetColumn;
   return {
-    key: `between:${leftDirectory.id}:${rightDirectory.id}`,
-    kind: 'between',
-    leftDirectory,
-    rightDirectory,
-    sourceSide: targetIsLeft ? 'left' : 'right',
+    call,
+    index,
+    sourceCall,
+    sourceStep,
+    targetTitle,
+    sourceSide,
+    targetSide,
+    sourceCorridor: corridors[sourceCorridorIndex] ?? outerRight,
+    targetCorridor: Math.abs(sourceColumn - targetColumn) > 1 ? corridors[targetCorridorIndex] : null,
   };
 }
 
-function layoutRoutes(routes) {
-  const portGroups = groupBy(routes, (route) => (
-    `${route.call.targetMethodId}:${route.call.targetSide}`
-  ));
-  portGroups.forEach((group) => {
-    const targetRect = group[0].targetRect;
+/** 按入线最多的一侧撑高标题，左右两侧可以独立使用同一高度。 */
+function prepareTargetHeights(portGroups) {
+  const heights = new Map();
+  for (const group of portGroups.values()) {
+    const title = group[0].targetTitle;
+    // 留出一个像素，避免缩放后的测量误差把刚好够用的端口间距判为不足。
+    const height = TARGET_PORT_MARGIN * 2 + (group.length - 1) * TARGET_PORT_GAP + 1;
+    heights.set(title, Math.max(heights.get(title) ?? 0, height));
+  }
+  for (const [title, height] of heights) {
+    title.style.setProperty('min-height', `${height}px`);
+  }
+}
+
+/** 测量当前的端口坐标，并在每条竖走廊中为所有竖段分道。 */
+function measureVerticalLanes(svg, content, routes, portGroups) {
+  // 1. 先确定实际端口位置，保证同一侧的入线端口分开。
+  for (const route of routes) {
+    const sourceRect = toSvgRect(svg, route.sourceCall.getBoundingClientRect());
+    route.sourceX = sourceRect[route.sourceSide];
+    route.sourceY = sourceRect.top + sourceRect.height / 2;
+  }
+  for (const group of portGroups.values()) {
+    const targetRect = toSvgRect(svg, group[0].targetTitle.getBoundingClientRect());
     const ports = assignTargetPorts(
-      group.map((route) => ({
-        id: route.call.id,
-        sourceY: centerY(route.sourceRect),
-        sortHint: route.call.lane,
-      })),
+      group.map((route) => ({ id: route.call.id, sourceY: route.sourceY, sortHint: route.index })),
       targetRect.top + TARGET_PORT_MARGIN,
       targetRect.bottom - TARGET_PORT_MARGIN,
       TARGET_PORT_GAP,
     );
-    group.forEach((route) => {
+    for (const route of group) {
+      route.targetX = targetRect[route.targetSide];
       route.targetY = ports.get(route.call.id);
-    });
-  });
+    }
+  }
 
-  const corridorGroups = groupBy(routes, (route) => route.corridor.key);
-  const corridors = [];
-  corridorGroups.forEach((group) => {
-    const assignments = assignIntervalLanes(
-      group.map((route) => ({
-        id: route.call.id,
-        startY: centerY(route.sourceRect),
-        endY: route.targetY,
-        sortHint: route.call.lane,
-      })),
-      LANE_CLEARANCE,
-    );
-    const laneCount = Math.max(...assignments.values()) + 1;
-    group.forEach((route) => {
-      route.laneIndex = assignments.get(route.call.id);
+  // 2. 同一条竖走廊内，相邻列的直连段和跨列线的两端一起分道。
+  const contentBottom = toSvgRect(svg, content.getBoundingClientRect()).bottom;
+  // 总线的每条横车道都在内容下方。先以第一条横车道作为所有竖段的下界，
+  // 最终分配到更低的横车道也不会改变任何竖段之间的重叠关系。
+  const firstBusY = contentBottom + CORRIDOR_MARGIN;
+  const segments = [];
+  for (const route of routes) {
+    const { call, index, sourceCorridor, targetCorridor, sourceY, targetY } = route;
+    segments.push({
+      corridor: sourceCorridor, id: call.id, startY: sourceY,
+      endY: targetCorridor ? firstBusY : targetY, sortHint: index,
     });
-    corridors.push({
-      ...group[0].corridor,
-      laneCount,
-    });
-  });
-
-  return { routes, corridors };
+    if (targetCorridor) {
+      segments.push({
+        corridor: targetCorridor, id: call.id, startY: targetY, endY: firstBusY, sortHint: index,
+      });
+    }
+  }
+  const lanesByCorridor = new Map();
+  for (const [corridor, group] of groupBy(segments, (segment) => segment.corridor)) {
+    lanesByCorridor.set(corridor, assignIntervalLanes(group, LANE_CLEARANCE));
+  }
+  return { contentBottom, lanesByCorridor };
 }
 
-function applyCorridorSpacing(root, corridors) {
-  const grid = root.querySelector('.directory-grid');
-  const betweenLaneCount = Math.max(
-    0,
-    ...corridors
-      .filter((corridor) => corridor.kind === 'between')
-      .map((corridor) => corridor.laneCount),
-  );
-  const requiredGap = CORRIDOR_MARGIN * 2 + betweenLaneCount * LANE_GAP;
-  grid.style.setProperty(
-    '--directory-gap',
-    `${Math.max(DEFAULT_DIRECTORY_GAP, requiredGap)}px`,
-  );
-
-  for (const kind of ['outer-left', 'outer-right']) {
-    const laneCount = Math.max(
-      0,
-      ...corridors
-        .filter((corridor) => corridor.kind === kind)
-        .map((corridor) => corridor.laneCount),
-    );
-    const property = kind === 'outer-left'
-      ? '--route-left-gutter'
-      : '--route-right-gutter';
-    const gutter = laneCount === 0
-      ? 0
-      : CORRIDOR_MARGIN * 2 + laneCount * LANE_GAP;
-    root.style.setProperty(property, `${gutter}px`);
+/** 按各条竖走廊自己的车道数更新相邻分支间距。 */
+function applyCorridorSpacing(root, lanesByCorridor) {
+  for (const [corridor, lanes] of lanesByCorridor) {
+    const width = corridorWidth(Math.max(...lanes.values()) + 1);
+    if (corridor.outer) {
+      root.style.setProperty('--route-right-gutter', `${width}px`);
+    } else {
+      corridor.anchor.style.setProperty('--corridor-gap-right', `${Math.max(DEFAULT_CORRIDOR_GAP, width)}px`);
+    }
   }
 }
 
-function buildCallElements(svg, route) {
-  const sourceX = route.corridor.sourceSide === 'left'
-    ? route.sourceRect.left
-    : route.sourceRect.right;
-  const targetX = route.call.targetSide === 'left'
-    ? route.targetRect.left
-    : route.targetRect.right;
-  const laneX = getLaneX(route.corridor, route.laneIndex);
+function corridorWidth(laneCount) {
+  return CORRIDOR_MARGIN * 2 + laneCount * LANE_GAP;
+}
+/** 根据端口和车道坐标创建三段或五段线，以及箭头点击区域。 */
+function buildCallElements(svg, route, busY) {
+  const { sourceX, sourceY, targetX, targetY, sourceLaneX, targetLaneX } = route;
+  const start = `M ${sourceX} ${sourceY} H ${sourceLaneX}`;
+  const bus = busY === null ? '' : ` V ${busY} H ${targetLaneX}`;
   const path = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'path');
-  const tone = route.sourceStep.dataset.tone === 'error' ? 'error' : 'normal';
-  path.setAttribute(
-    'd',
-    `M ${sourceX} ${centerY(route.sourceRect)} H ${laneX} V ${route.targetY} H ${targetX}`,
-  );
-  path.setAttribute(
-    'class',
-    `call-line call-line--${route.call.kind} call-line--${tone}`,
-  );
+  const kind = route.call.kind;
+  const tone = route.sourceStep.dataset.tone === 'error' ? 'error' : kind === 'bridge' ? 'bridge' : 'normal';
+  path.setAttribute('d', `${start}${bus} V ${targetY} H ${targetX}`);
+  path.classList.add('call-line', `call-line--${kind}`, `call-line--${tone}`);
   path.setAttribute('data-call-line', '');
   path.setAttribute('data-call-id', route.call.id);
   path.setAttribute('data-source-method-id', route.call.sourceMethodId);
@@ -291,7 +240,7 @@ function buildCallElements(svg, route) {
   path.append(title);
 
   const arrow = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'circle');
-  const arrowOffset = route.call.targetSide === 'left' ? -8 : 8;
+  const arrowOffset = route.targetSide === 'left' ? -8 : 8;
   arrow.setAttribute('class', 'call-arrow-hit');
   arrow.setAttribute('cx', targetX + arrowOffset);
   arrow.setAttribute('cy', route.targetY);
@@ -302,26 +251,12 @@ function buildCallElements(svg, route) {
   return [path, arrow];
 }
 
-function getLaneX(corridor, laneIndex) {
-  if (corridor.kind === 'between') {
-    return corridor.leftDirectory.rect.right
-      + CORRIDOR_MARGIN
-      + laneIndex * LANE_GAP;
-  }
-  if (corridor.kind === 'outer-left') {
-    return corridor.directory.rect.left
-      - CORRIDOR_MARGIN
-      - laneIndex * LANE_GAP;
-  }
-  return corridor.directory.rect.right
-    + CORRIDOR_MARGIN
-    + laneIndex * LANE_GAP;
-}
-
 function resetDynamicLayout(root) {
-  root.querySelector('.directory-grid')?.style.removeProperty('--directory-gap');
-  root.style.removeProperty('--route-left-gutter');
+  root.querySelectorAll('.directory-children > [style]').forEach((branch) => {
+    branch.style.removeProperty('--corridor-gap-right');
+  });
   root.style.removeProperty('--route-right-gutter');
+  root.style.removeProperty('--route-bottom-gutter');
   root.querySelectorAll('[data-method-target]').forEach((title) => {
     title.style.removeProperty('min-height');
   });
@@ -335,10 +270,6 @@ function groupBy(values, getKey) {
     groups.get(key).push(value);
   });
   return groups;
-}
-
-function centerY(rect) {
-  return rect.top + rect.height / 2;
 }
 
 function findByData(root, key, value) {

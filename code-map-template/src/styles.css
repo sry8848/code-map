@@ -121,6 +121,12 @@ code {
   border-color: #cf3d4e;
 }
 
+.legend-line--bridge {
+  border-top: 0;
+  height: 3px;
+  background: repeating-linear-gradient(to right, #0f7694 0 8px, transparent 8px 12px, #0f7694 12px 14px, transparent 14px 18px);
+}
+
 #error-panel {
   margin: 14px clamp(20px, 4vw, 56px) 0;
   padding: 10px 14px;
@@ -163,7 +169,6 @@ code {
 .panzoom-content {
   position: relative;
   width: max-content;
-  min-width: 2604px;
   min-height: 100%;
   padding: 28px;
   transform-origin: 0 0;
@@ -180,22 +185,39 @@ code {
   width: max-content;
   padding: 18px;
   padding-right: calc(18px + var(--route-right-gutter, 0px));
-  padding-left: calc(18px + var(--route-left-gutter, 0px));
+  padding-bottom: calc(18px + var(--route-bottom-gutter, 0px));
   background: #ddecff;
   box-shadow: 0 12px 28px rgb(57 86 126 / 12%);
 }
 
-.directory-grid {
-  display: grid;
-  grid-template-columns: 760px 650px 760px;
-  gap: var(--directory-gap, 180px);
-  align-items: start;
-  margin-top: 16px;
+.directory-children {
+  display: flex;
+  align-items: flex-start;
+  margin-top: 14px;
+}
+
+.directory-children > :not(:last-child) {
+  --corridor-gap-right: 160px;
+  margin-right: var(--corridor-gap-right);
 }
 
 .directory--child {
+  flex: none;
   padding: 16px;
   background: #eee5ff;
+}
+
+.directory--alternate {
+  background: #e6ecff;
+}
+
+[data-lane-column] {
+  flex: none;
+  width: 680px;
+}
+
+.file-column > .file-node:first-child {
+  margin-top: 0;
 }
 
 .node-header {
@@ -250,7 +272,7 @@ code {
   z-index: 1;
   min-width: 0;
   margin-top: 14px;
-  padding: 14px 104px 18px 14px;
+  padding: 14px 16px 16px;
   border: 1px solid #e6d58d;
   border-radius: 14px;
   background: #fff4c9;
@@ -367,7 +389,7 @@ code {
   background: #fff;
 }
 
-.io-summary {
+.io-toggle {
   padding: 9px 11px;
   color: #26344c;
   font-size: 12px;
@@ -375,7 +397,7 @@ code {
   cursor: pointer;
 }
 
-.io-summary:hover {
+.io-toggle:hover {
   background: #f3f7fc;
 }
 
@@ -392,8 +414,7 @@ code {
   line-height: 1.7;
 }
 
-.input-note,
-.output-summary {
+.io-summary {
   padding: 8px 10px;
   border-radius: 6px;
   background: #f1f5fa;
@@ -418,6 +439,7 @@ code {
 
 .field-summary {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: baseline;
   min-width: 0;
@@ -427,7 +449,6 @@ code {
 }
 
 .field-name {
-  flex: none;
   color: #173b67;
   font-weight: 700;
 }
@@ -437,53 +458,20 @@ code {
   overflow-wrap: anywhere;
 }
 
-.field-help {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  align-self: center;
+.field-type {
+  padding: 0 6px;
+  border-radius: 4px;
+  color: #475569;
+  background: #eef2f8;
 }
 
-.field-help-trigger {
-  display: inline-grid;
-  width: 19px;
-  height: 19px;
-  padding: 0;
-  place-items: center;
-  border: 1px solid #8aa2c3;
-  border-radius: 50%;
-  color: #285b98;
-  background: #edf5ff;
-  font-size: 11px;
-  font-weight: 800;
-  cursor: help;
-}
-
-.field-help-popover {
-  position: absolute;
-  z-index: 30;
-  right: -6px;
-  bottom: calc(100% + 7px);
-  width: min(360px, 70vw);
-  padding: 10px 12px;
-  border: 1px solid #9fb3cf;
-  border-radius: 8px;
-  color: #263750;
-  background: #fff;
-  box-shadow: 0 10px 28px rgb(31 49 77 / 22%);
-  font-size: 12px;
-  line-height: 1.7;
-  opacity: 0;
-  visibility: hidden;
-  transform: translateY(-4px);
-  transition: opacity 120ms ease, transform 120ms ease, visibility 120ms ease;
-  pointer-events: none;
-}
-
-.field-help:hover .field-help-popover {
-  opacity: 1;
-  visibility: visible;
-  transform: translateY(0);
+.field-children {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0 12px;
+  padding-left: 10px;
+  border-left: 2px solid #d7e1ef;
+  list-style: none;
 }
 
 .detail-title,
@@ -593,6 +581,11 @@ code {
   background: #fff0b9;
 }
 
+.call-kind--bridge {
+  color: #0b5d75;
+  background: #dff4fa;
+}
+
 .call-label {
   color: #687388;
 }
@@ -635,6 +628,11 @@ code {
   stroke-dasharray: 8 7;
 }
 
+.call-line--bridge {
+  stroke: #0f7694;
+  stroke-dasharray: 10 5 2 5;
+}
+
 .call-line--error {
   stroke: #cf3d4e;
 }
@@ -656,6 +654,7 @@ code {
 }
 
 .arrow-marker--normal { fill: #249660; }
+.arrow-marker--bridge { fill: #0f7694; }
 .arrow-marker--error { fill: #cf3d4e; }
 .arrow-marker--focus { fill: #176fd1; }
 

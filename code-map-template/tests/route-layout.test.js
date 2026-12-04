@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   assignIntervalLanes,
   assignTargetPorts,
+  orderSiblingIds,
 } from '../src/route-layout.js';
 
 test('相交或安全余量接触的区间不能复用通道', () => {
@@ -99,5 +100,47 @@ test('单目标端口使用边界中心并拒绝无效空间', () => {
   );
   assert.throws(() => assignTargetPorts([], 20, 10, 6), RangeError);
   assert.throws(() => assignTargetPorts([], 10, 20, -1), RangeError);
+});
+
+test('无环的兄弟目录按调用顺序排列，与输入顺序无关', () => {
+  const edges = [{ from: 'A', to: 'B' }, { from: 'B', to: 'C' }, { from: 'A', to: 'D' }];
+  const expected = ['A', 'B', 'C', 'D'];
+
+  assert.deepEqual(orderSiblingIds(['D', 'C', 'B', 'A'], edges), expected);
+  assert.deepEqual(orderSiblingIds(['B', 'D', 'A', 'C'], [...edges].reverse()), expected);
+});
+
+test('互调目录优先摆入口，入口相同时稳定按 ID 破环', () => {
+  const ids = Object.freeze(['B', 'A']);
+  const edges = [{ from: 'A', to: 'B' }, { from: 'B', to: 'A' }];
+
+  assert.deepEqual(orderSiblingIds(ids, edges, new Map([['B', 1]])), ['B', 'A']);
+  assert.deepEqual(orderSiblingIds(ids, edges), ['A', 'B']);
+  assert.deepEqual(orderSiblingIds([...ids].reverse(), [...edges].reverse()), ['A', 'B']);
+  assert.deepEqual(ids, ['B', 'A']);
+});
+
+test('破环时累加跨目录调用权重，忽略目录内和范围外的调用', () => {
+  const edges = [
+    { from: 'B', to: 'A', weight: 3 },
+    { from: 'B', to: 'A', weight: 2 },
+    { from: 'A', to: 'B', weight: 1 },
+    { from: 'A', to: 'A', weight: 10 },
+    { from: 'A', to: '外部', weight: 10 },
+  ];
+
+  assert.deepEqual(orderSiblingIds(['A', 'B'], edges), ['B', 'A']);
+});
+
+test('底部总线分开水平跨度重叠的调用，并让分离的跨度复用车道', () => {
+  const lanes = assignIntervalLanes([
+    { id: 'left', startY: 10, endY: 70, sortHint: 0 },
+    { id: 'overlap', startY: 50, endY: 100, sortHint: 1 },
+    { id: 'right', startY: 130, endY: 160, sortHint: 2 },
+  ], 6);
+
+  assert.equal(lanes.get('left'), 0);
+  assert.equal(lanes.get('overlap'), 1);
+  assert.equal(lanes.get('right'), 0);
 });
 

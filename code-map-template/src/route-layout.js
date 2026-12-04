@@ -1,5 +1,5 @@
 /**
- * 为正交线路的竖直区间分配可复用通道。
+ * 为正交线路在同一坐标轴上的区间分配可复用通道。
  *
  * @param {Array<{id: string, startY: number, endY: number, sortHint: number}>} routes
  *   待分配线路；sortHint 只用于几何完全相同时保持稳定顺序。
@@ -85,6 +85,53 @@ export function assignTargetPorts(routes, top, bottom, minimumGap) {
     route.id,
     top + spacing * index,
   ]));
+}
+
+/**
+ * 按调用方向计算同层目录的固定列序。
+ *
+ * @param {string[]} ids 兄弟目录 ID。
+ * @param {Array<{from: string, to: string, weight?: number}>} edges 跨目录的调用边。
+ * @param {Map<string, number>} entryCounts 各目录子树的展开入口数量。
+ * @returns {string[]} 从左到右排列的目录 ID。
+ */
+export function orderSiblingIds(ids, edges = [], entryCounts = new Map()) {
+  // 1. 只记录当前这一层兄弟之间的调用权重。
+  const remaining = new Set(ids);
+  const outgoing = new Map(ids.map((id) => [id, new Map()]));
+  for (const { from, to, weight = 1 } of edges) {
+    if (from === to || !remaining.has(from) || !remaining.has(to)) continue;
+    const targets = outgoing.get(from);
+    targets.set(to, (targets.get(to) ?? 0) + weight);
+  }
+
+  // 2. 从剩余目录中逐个挑选最靠左的目录。
+  const ordered = [];
+  while (remaining.size > 0) {
+    const weights = new Map([...remaining].map((id) => [id, { id, in: 0, out: 0 }]));
+    for (const from of remaining) {
+      for (const [to, weight] of outgoing.get(from)) {
+        if (!remaining.has(to)) continue;
+        weights.get(from).out += weight;
+        weights.get(to).in += weight;
+      }
+    }
+
+    const candidates = [...weights.values()];
+    const sources = candidates.filter(({ in: incoming }) => incoming === 0);
+    // 互调形成环时没有无入度节点，优先排入口，再用净出边权重决定方向。
+    const eligible = sources.length > 0 ? sources : candidates;
+    eligible.sort((left, right) => (
+      (entryCounts.get(right.id) ?? 0) - (entryCounts.get(left.id) ?? 0)
+      || (right.out - right.in) - (left.out - left.in)
+      || right.out - left.out
+      || left.id.localeCompare(right.id)
+      || Number(left.id > right.id) - Number(left.id < right.id)
+    ));
+    ordered.push(eligible[0].id);
+    remaining.delete(eligible[0].id);
+  }
+  return ordered;
 }
 
 function normalizeRoutes(routes, coordinateNames) {

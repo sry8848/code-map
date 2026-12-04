@@ -5,23 +5,32 @@ import {
   drawCallLines,
 } from './call-lines.js';
 import { mapData } from './map-data.js';
+import { orderSiblingIds } from './route-layout.js';
 import './styles.css';
 
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 2.4;
 const ZOOM_STEP = 1.2;
+const CALL_KIND_LABELS = { certain: '确定调用', conditional: '条件调用', bridge: '解耦触发' };
 
 const app = document.querySelector('#app');
 const errorPanel = document.querySelector('#error-panel');
 const methodById = new Map(
   mapData.methods.map((method) => [method.id, method]),
 );
+const callsBySourceMethodId = groupBy(mapData.calls, (call) => call.sourceMethodId);
 const runtimeErrors = { lines: null, panzoom: null };
 
 let panzoomInstance = null;
 let redrawFrame = null;
 let lineFocus = null;
 const navigationStack = [];
+
+document.title = mapData.meta.title;
+document.querySelector('#map-title').textContent = mapData.meta.title;
+const subtitle = document.querySelector('#map-subtitle');
+subtitle.textContent = mapData.meta.subtitle ?? '';
+subtitle.hidden = !mapData.meta.subtitle;
 
 const canvas = createElement('section', 'panzoom-content');
 const callSvg = createCallSvg();
@@ -39,41 +48,97 @@ initializePanzoom();
 window.addEventListener('resize', requestRedraw);
 document.fonts?.ready.then(requestRedraw);
 
+/** 将 MapData 的目录、文件和方法渲染为列序固定的目录树。 */
 function renderCodeTree() {
-  const rootDirectory = mapData.directories
-    .find((directory) => directory.parentId === null);
-  const childDirectories = mapData.directories
-    .filter((directory) => directory.parentId === rootDirectory.id);
+  // 1. 建立目录、文件和方法的索引，从根目录开始组装子树。
+  const childrenByParentId = groupBy(mapData.directories, (directory) => directory.parentId);
+  const filesByDirectoryId = groupBy(mapData.files, (file) => file.directoryId);
+  const methodsByFileId = groupBy(mapData.methods, (method) => method.fileId);
 
-  const root = createElement('section', 'directory directory--root');
-  root.dataset.directoryId = rootDirectory.id;
-  root.append(renderNodeHeader('顶层目录', rootDirectory.name, rootDirectory.description));
+  function buildNode(directory) {
+    const files = filesByDirectoryId.get(directory.id) ?? [];
+    const children = (childrenByParentId.get(directory.id) ?? []).map(buildNode);
+    const directMethods = files.flatMap((file) => methodsByFileId.get(file.id));
+    return {
+      directory,
+      files,
+      children,
+      methodIds: directMethods.map(({ id }) => id).concat(children.flatMap((child) => child.methodIds)),
+      entryCount: directMethods.filter(({ defaultExpanded }) => defaultExpanded).length
+        + children.reduce((count, child) => count + child.entryCount, 0),
+    };
+  }
 
-  const grid = createElement('div', 'directory-grid');
-  childDirectories.forEach((directory) => grid.append(renderDirectory(directory)));
-  root.append(grid);
-  return root;
+  // 2. 渲染时排列各层子目录。折叠卡片只触发走线测量。
+  const [root] = childrenByParentId.get(null);
+  return renderDirectory(buildNode(root), 0, methodsByFileId);
 }
 
-function renderDirectory(directory) {
-  const container = createElement('section', 'directory directory--child');
-  container.dataset.directoryId = directory.id;
-  container.append(renderNodeHeader('子目录', directory.name, directory.description));
+/** 按同层子树间的调用方向排列节点，供目录的首次渲染使用。 */
+function orderDirectoryChildren(children) {
+  if (children.length < 2) return children;
 
-  mapData.files
-    .filter((file) => file.directoryId === directory.id)
-    .forEach((file) => container.append(renderFile(file)));
+  // 1. 将每个方法映射到当前层包含它的目录。
+  const childById = new Map(children.map((child) => [child.directory.id, child]));
+  const childIdByMethodId = new Map();
+  const entryCounts = new Map();
+  for (const { directory, methodIds, entryCount } of children) {
+    entryCounts.set(directory.id, entryCount);
+    methodIds.forEach((id) => childIdByMethodId.set(id, directory.id));
+  }
+
+  // 2. 将方法间调用转换为同层目录间的边。
+  const edges = [];
+  for (const { sourceMethodId, targetMethodId } of mapData.calls) {
+    const from = childIdByMethodId.get(sourceMethodId);
+    const to = childIdByMethodId.get(targetMethodId);
+    if (from && to && from !== to) edges.push({ from, to });
+  }
+  return orderSiblingIds([...childById.keys()], edges, entryCounts)
+    .map((id) => childById.get(id));
+}
+
+/** 递归渲染一个目录框，并标记承载文件的最内层列。 */
+function renderDirectory(node, depth, methodsByFileId) {
+  // 1. 渲染目录标题和直属文件。
+  const { directory, files, children } = node;
+  const isRoot = depth === 0;
+  const container = createElement('section', `directory ${isRoot ? 'directory--root' : 'directory--child'}`);
+  container.dataset.directoryId = directory.id;
+  container.dataset.depth = String(depth);
+  if (!isRoot && depth % 2 === 0) container.classList.add('directory--alternate');
+  container.append(renderNodeHeader(isRoot ? '顶层目录' : '目录', directory.name, directory.description));
+  const fileList = createElement('div', 'file-list');
+  files.forEach((file) => fileList.append(renderFile(file, methodsByFileId.get(file.id))));
+
+  // 2. 叶子目录直接承载文件，混合目录的直属文件放在子目录旁边。
+  if (children.length === 0 && !isRoot) {
+    container.dataset.laneColumn = '';
+    container.append(fileList);
+    return container;
+  }
+
+  const branches = createElement('div', 'directory-children');
+  if (files.length > 0) {
+    // 单列地图也让文件列与根框分开，给右侧走廊留出独立的测量边界。
+    fileList.classList.add('file-column');
+    fileList.dataset.laneColumn = '';
+    branches.append(fileList);
+  }
+  for (const child of orderDirectoryChildren(children)) {
+    branches.append(renderDirectory(child, depth + 1, methodsByFileId));
+  }
+  container.append(branches);
   return container;
 }
 
-function renderFile(file) {
+function renderFile(file, fileMethods) {
   const container = createElement('article', 'file-node');
   container.dataset.fileId = file.id;
   container.append(renderNodeHeader('文件', file.name, file.description, file.path));
 
   const methods = createElement('div', 'method-list');
-  mapData.methods
-    .filter((method) => method.fileId === file.id)
+  [...fileMethods]
     .sort((left, right) => left.source.startLine - right.source.startLine)
     .forEach((method) => methods.append(renderMethod(method)));
   container.append(methods);
@@ -86,19 +151,17 @@ function renderMethod(method) {
     `method-card panzoom-exclude${method.compact ? ' method-card--compact' : ''}`,
   );
   details.dataset.methodId = method.id;
-  details.open = method.defaultExpanded;
+  details.open = Boolean(method.defaultExpanded);
 
   const summary = createElement('summary', 'method-summary panzoom-exclude');
   summary.dataset.methodTarget = '';
-  summary.append(
-    createElement('code', 'method-signature', getMethodName(method.signature)),
-    createElement('span', 'method-meaning', method.meaning),
-  );
+  const shortName = createElement('code', 'method-signature', `${method.name}()`);
+  shortName.title = method.signature;
+  summary.append(shortName, createElement('span', 'method-meaning', method.meaning));
 
   const body = createElement('div', 'method-body');
   body.append(renderLineFocusControls(method));
-  body.append(renderInputs(method));
-  body.append(renderOutput(method.output));
+  body.append(renderIoSection('输入', method.input), renderIoSection('输出', method.output));
 
   const logic = createElement('section', 'logic-section');
   logic.append(createElement('h4', 'detail-title', '按真实执行顺序'));
@@ -135,59 +198,34 @@ function renderLineFocusControls(method) {
   return controls;
 }
 
-function renderInputs(method) {
+/** 为输入或输出创建可折叠的概要和字段列表。 */
+function renderIoSection(label, io) {
   const section = createElement('details', 'io-section panzoom-exclude');
-  section.append(createElement('summary', 'io-summary panzoom-exclude', '输入'));
+  section.append(createElement('summary', 'io-toggle panzoom-exclude', label));
   const content = createElement('div', 'io-content');
-  if (method.inputNote) {
-    content.append(createElement('p', 'input-note', method.inputNote));
-  }
-  if (method.inputs.length > 0) {
-    content.append(renderFieldList(method.inputs));
+  content.append(createElement('p', 'io-summary', io.summary));
+  if (io.items?.length) {
+    content.append(renderIoFieldList(io.items));
   }
   section.append(content);
   section.addEventListener('toggle', requestRedraw);
   return section;
 }
 
-function renderOutput(output) {
-  const section = createElement('details', 'io-section panzoom-exclude');
-  section.append(createElement('summary', 'io-summary panzoom-exclude', '输出'));
-  const content = createElement('div', 'io-content');
-  content.append(createElement('p', 'output-summary', output.summary));
-  if (output.fields?.length) {
-    content.append(renderFieldList(output.fields));
+/** 渲染一层字段，保留 MapData 中的字段顺序和子字段结构。 */
+function renderIoFieldList(fields, nested = false) {
+  const list = createElement('ul', nested ? 'field-children' : 'field-list');
+  for (const field of fields) {
+    const item = createElement('li', 'field-row');
+    const summary = createElement('div', 'field-summary');
+    summary.append(createElement('code', 'field-name', field.name));
+    if (field.type) summary.append(createElement('code', 'field-type', field.type));
+    summary.append(createElement('span', 'field-description', field.desc));
+    item.append(summary);
+    if (field.fields?.length) item.append(renderIoFieldList(field.fields, true));
+    list.append(item);
   }
-  section.append(content);
-  section.addEventListener('toggle', requestRedraw);
-  return section;
-}
-
-function renderFieldList(fields) {
-  const list = createElement('ul', 'field-list');
-  fields.forEach((field) => list.append(renderField(field)));
   return list;
-}
-
-function renderField(field) {
-  const item = createElement('li', 'field-row');
-  const summary = createElement('div', 'field-summary');
-  summary.append(
-    createElement('code', 'field-name', field.name),
-    createElement('span', 'field-description', field.summary),
-  );
-
-  if (field.detail) {
-    const help = createElement('span', 'field-help');
-    const trigger = createElement('span', 'field-help-trigger', '?');
-    const popover = createElement('span', 'field-help-popover', field.detail);
-    popover.setAttribute('role', 'tooltip');
-    help.append(trigger, popover);
-    summary.append(help);
-  }
-
-  item.append(summary);
-  return item;
 }
 
 function renderStep(method, step) {
@@ -199,9 +237,8 @@ function renderStep(method, step) {
   container.dataset.tone = step.tone;
   container.append(createElement('p', 'logic-text', step.text));
 
-  const calls = mapData.calls.filter(
-    (call) => call.sourceMethodId === method.id && call.sourceStepId === step.id,
-  );
+  const calls = (callsBySourceMethodId.get(method.id) ?? [])
+    .filter((call) => call.sourceStepId === step.id);
   if (calls.length > 0) {
     const callList = createElement('ul', 'step-call-list');
     calls.forEach((call) => {
@@ -211,16 +248,16 @@ function renderStep(method, step) {
       const targetButton = createElement(
         'button',
         'call-target panzoom-exclude',
-        getMethodName(target.signature),
+        `${target.name}()`,
       );
       targetButton.type = 'button';
       targetButton.dataset.targetMethodId = target.id;
-      targetButton.title = `展开并跳转到 ${getMethodName(target.signature)}`;
+      targetButton.title = target.signature;
       item.append(
         createElement(
           'span',
           `call-kind call-kind--${call.kind}`,
-          call.kind === 'certain' ? '确定调用' : '条件调用',
+          call.tag || CALL_KIND_LABELS[call.kind],
         ),
         targetButton,
         createElement('span', 'call-label', `：${call.label}`),
@@ -239,7 +276,8 @@ function renderNodeHeader(type, name, description, path = null) {
     createElement('span', 'node-type', type),
     createElement('code', 'node-name', name),
   );
-  header.append(title, createElement('p', 'node-description', description));
+  header.append(title);
+  if (description) header.append(createElement('p', 'node-description', description));
   if (path) header.append(createElement('code', 'file-path', path));
   return header;
 }
@@ -500,6 +538,7 @@ function createCallSvg() {
   svg.setAttribute('aria-hidden', 'true');
   const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
   defs.append(createArrowMarker('arrow-normal', 'arrow-marker--normal'));
+  defs.append(createArrowMarker('arrow-bridge', 'arrow-marker--bridge'));
   defs.append(createArrowMarker('arrow-error', 'arrow-marker--error'));
   defs.append(createArrowMarker('arrow-focus', 'arrow-marker--focus'));
   svg.append(defs);
@@ -528,8 +567,14 @@ function renderErrors() {
   errorPanel.replaceChildren(...messages.map((message) => createElement('p', '', message)));
 }
 
-function getMethodName(signature) {
-  return `${signature.slice(0, signature.indexOf('('))}()`;
+function groupBy(values, getKey) {
+  const groups = new Map();
+  for (const value of values) {
+    const key = getKey(value);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(value);
+  }
+  return groups;
 }
 
 function findByData(root, key, value) {
