@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   globSync,
   mkdirSync,
@@ -11,6 +12,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { JavacWrapperConfig } from "./javac-scip-wrapper.js";
 
 export interface ScipIndexOptions {
   /** 可选覆盖底层索引器命令路径（默认使用 scip-java 或环境变量 CODE_MAP_SCIP_JAVA_BIN） */
@@ -24,181 +27,7 @@ interface ExecResult {
   error?: Error;
 }
 
-const CODEMAP_JAVAC_WRAPPER_SOURCE = `import java.io.File;
-import java.io.FileInputStream;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
-import java.util.Properties;
-import java.util.UUID;
-
-public class CodemapJavacWrapper {
-  private static List<String> parseArgFile(Path path) throws IOException {
-    String content = Files.readString(path, StandardCharsets.UTF_8);
-    List<String> tokens = new ArrayList<>();
-    StringBuilder cur = new StringBuilder();
-    boolean inToken = false;
-    char quote = 0;
-
-    for (int i = 0; i < content.length(); i++) {
-      char c = content.charAt(i);
-      if (quote != 0) {
-        if (c == quote) {
-          quote = 0;
-        } else if (c == '\\\\' && i + 1 < content.length()) {
-          char next = content.charAt(++i);
-          if (next == 'n') cur.append('\\n');
-          else if (next == 'r') cur.append('\\r');
-          else if (next == 't') cur.append('\\t');
-          else cur.append(next);
-        } else {
-          cur.append(c);
-        }
-      } else {
-        if (c == '#') {
-          while (i + 1 < content.length() && content.charAt(i + 1) != '\\n') i++;
-        } else if (Character.isWhitespace(c)) {
-          if (inToken) {
-            tokens.add(cur.toString());
-            cur.setLength(0);
-            inToken = false;
-          }
-        } else if (c == '"' || c == '\\'') {
-          quote = c;
-          inToken = true;
-        } else if (c == '\\\\' && i + 1 < content.length()) {
-          cur.append(content.charAt(++i));
-          inToken = true;
-        } else {
-          cur.append(c);
-          inToken = true;
-        }
-      }
-    }
-    if (inToken) {
-      tokens.add(cur.toString());
-    }
-    return tokens;
-  }
-
-  private static String quoteArgFileToken(String token) {
-    return "\\"" + token.replace("\\\\", "\\\\\\\\").replace("\\"", "\\\\\\"") + "\\"";
-  }
-
-  public static void main(String[] args) throws Exception {
-    Path workDir = Path.of(
-        CodemapJavacWrapper.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-
-    Properties props = new Properties();
-    try (InputStreamReader reader = new InputStreamReader(
-        new FileInputStream(workDir.resolve("wrapper.properties").toFile()),
-        StandardCharsets.UTF_8)) {
-      props.load(reader);
-    }
-
-    String javacBin = props.getProperty("javacBin");
-    for (String arg : args) {
-      if ("-version".equals(arg) || "--version".equals(arg) || "-fullversion".equals(arg)) {
-        List<String> verCmd = new ArrayList<>();
-        verCmd.add(javacBin);
-        verCmd.addAll(Arrays.asList(args));
-        System.exit(new ProcessBuilder(verCmd).inheritIO().start().waitFor());
-      }
-    }
-
-    List<String> expanded = new ArrayList<>();
-    for (String arg : args) {
-      if (arg.startsWith("@")) {
-        Path argFile = Path.of(arg.substring(1));
-        if (Files.isRegularFile(argFile)) {
-          expanded.addAll(parseArgFile(argFile));
-          continue;
-        }
-      }
-      expanded.add(arg);
-    }
-
-    String pluginJar = props.getProperty("pluginJar");
-    String srcRootOpt = Path.of(props.getProperty("sourceRoot"))
-        .toAbsolutePath()
-        .normalize()
-        .toString()
-        .replace('\\\\', '/');
-    String targetRoot = Path.of(props.getProperty("targetRoot"))
-        .toAbsolutePath()
-        .normalize()
-        .toString()
-        .replace('\\\\', '/');
-
-    boolean hasProcessorPath = expanded.contains("-processorpath") || expanded.contains("--processor-path");
-    boolean pathUpdated = false;
-    List<String> rewritten = new ArrayList<>();
-    List<String> launcherArgs = new ArrayList<>();
-    String prev = "";
-
-    for (String tok : expanded) {
-      if (tok.startsWith("-J")) {
-        launcherArgs.add(tok);
-        prev = tok;
-        continue;
-      }
-      if (tok.startsWith("-Xplugin:ErrorProne") || tok.startsWith("-Xlint")) {
-        prev = tok;
-        continue;
-      }
-      if ("-processorpath".equals(prev) || "--processor-path".equals(prev)) {
-        rewritten.add(pluginJar + File.pathSeparator + tok);
-        pathUpdated = true;
-      } else if (!hasProcessorPath && ("-classpath".equals(prev) || "-cp".equals(prev) || "--class-path".equals(prev))) {
-        rewritten.add(pluginJar + File.pathSeparator + tok);
-        pathUpdated = true;
-      } else {
-        rewritten.add(tok);
-      }
-      prev = tok;
-    }
-
-    if (!pathUpdated) {
-      rewritten.add("-classpath");
-      rewritten.add(pluginJar);
-    }
-
-    rewritten.add("-Xplugin:semanticdb -sourceroot:" + srcRootOpt + " -targetroot:" + targetRoot);
-
-    Path newOpts = workDir.resolve("javacopts-" + UUID.randomUUID() + ".txt");
-    List<String> quotedLines = new ArrayList<>(rewritten.size());
-    for (String tok : rewritten) {
-      quotedLines.add(quoteArgFileToken(tok));
-    }
-    Files.write(newOpts, quotedLines, StandardCharsets.UTF_8);
-
-    List<String> cmd = new ArrayList<>();
-    cmd.add(javacBin);
-    cmd.add("-J-Dfile.encoding=UTF-8");
-    String[] exports = {
-      "jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED",
-      "jdk.compiler/com.sun.tools.javac.code=ALL-UNNAMED",
-      "jdk.compiler/com.sun.tools.javac.model=ALL-UNNAMED",
-      "jdk.compiler/com.sun.tools.javac.tree=ALL-UNNAMED",
-      "jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED"
-    };
-    for (String exp : exports) {
-      cmd.add("-J--add-exports");
-      cmd.add("-J" + exp);
-    }
-    cmd.addAll(launcherArgs);
-    cmd.add("@" + newOpts.toString());
-
-    int exitCode = new ProcessBuilder(cmd).inheritIO().start().waitFor();
-    System.exit(exitCode);
-  }
-}
-`;
+const SCIP_JAVA_WIN_ARTIFACT = "com.sourcegraph:scip-java_2.13:0.12.3";
 
 function ensureScipOutputDirectory(outputScipPath: string): void {
   const dir = dirname(outputScipPath);
@@ -304,31 +133,28 @@ function locateScipJavaJar(env: NodeJS.ProcessEnv, cwd: string): string {
     }
   }
 
-  const fetched = runCommandSync(
-    "cs",
-    ["fetch", "com.sourcegraph:scip-java_2.13:latest.release"],
-    cwd,
-    env,
-  );
-  assertExecSucceeded("cs fetch scip-java", fetched);
+  const fetched = runCommandSync("cs", ["fetch", SCIP_JAVA_WIN_ARTIFACT], cwd, env);
+  assertExecSucceeded(`cs fetch ${SCIP_JAVA_WIN_ARTIFACT}`, fetched);
   const jarLine = fetched.stdout
     .split(/\r?\n/)
     .map((s) => s.trim())
-    .find((s) => /scip-java_.*\.jar$/i.test(s));
+    .find((s) => /scip-java_[^\\/]+\.jar$/i.test(s) && !s.endsWith("-sources.jar"));
   if (!jarLine || !existsSync(jarLine)) {
-    throw new Error("Unable to locate scip-java JAR for extracting semanticdb-plugin.jar.");
+    throw new Error(
+      `Unable to locate ${SCIP_JAVA_WIN_ARTIFACT} JAR for extracting semanticdb-plugin.jar.`,
+    );
   }
   return jarLine;
 }
 
-function escapeJavaPropertyValue(val: string): string {
-  return val.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
-}
-
 /**
- * 上游 `scip-java index` 的 MavenBuildTool 硬编码了 `mvn`（无 `.cmd`）及 `#!/usr/bin/env bash` 包装脚本，
- * 在原生 Windows 下无法直接运行。针对 Windows Maven 项目，这里直接提取内置 `semanticdb-plugin.jar`
- * 完成带 SemanticDB 探针的 `mvn test-compile`，再调用跨平台的 `scip-java index-semanticdb` 打包。
+ * 原生 Windows + Maven 兼容流水线：
+ * 1. 上游 `scip-java`（含 0.12.x 及迁移后的 `org.scip-code:scip-java` 0.13.0~0.14.2）的
+ *    `MavenBuildTool` 均硬编码了无后缀 `mvn` 与 `.sh` Bash 脚本，`scip-java index` 在原生 Windows 下无法启动；
+ * 2. 且 `org.scip-code:scip-java` 0.13.0~0.14.2 的 `ScipWriter` 硬编码了 `PosixFilePermissions`，
+ *    在 Windows NTFS 上调用 `Files.createTempFile` 会直接抛出 `UnsupportedOperationException`；
+ * 3. 因此 Windows 下采用 `0.12.3` 的 `semanticdb-plugin.jar` + 轻量 Node 参数注入脚本运行
+ *    `mvn test-compile`，最后用跨平台的 `scip-java index-semanticdb` 输出标准 `index.scip`。
  */
 function generateMavenScipOnWindows(
   projectRoot: string,
@@ -336,28 +162,25 @@ function generateMavenScipOnWindows(
   scipCommand: string,
   env: NodeJS.ProcessEnv,
 ): void {
+  // 前置校验索引器可执行文件有效（确保 CODE_MAP_SCIP_JAVA_BIN 自定义路径与错误拦截均一致生效）
+  assertExecSucceeded(
+    `${scipCommand} --version`,
+    runCommandSync(scipCommand, ["--version"], projectRoot, env),
+  );
+
   const workDir = mkdtempSync(join(tmpdir(), "codemap-scip-java-"));
   try {
     const scipJavaJar = locateScipJavaJar(env, workDir);
     const jarBin = resolveJdkTool("jar");
     const javacBin = resolveJdkTool("javac");
-    const javaBin = resolveJdkTool("java");
 
     assertExecSucceeded(
       "jar xf semanticdb-plugin.jar",
       runCommandSync(jarBin, ["xf", scipJavaJar, "semanticdb-plugin.jar"], workDir, env),
     );
     const pluginJar = join(workDir, "semanticdb-plugin.jar");
-
     const targetRoot = join(workDir, "semanticdb-targetroot");
     mkdirSync(targetRoot, { recursive: true });
-
-    const wrapperJava = join(workDir, "CodemapJavacWrapper.java");
-    writeFileSync(wrapperJava, CODEMAP_JAVAC_WRAPPER_SOURCE, "utf8");
-    assertExecSucceeded(
-      "javac CodemapJavacWrapper.java",
-      runCommandSync(javacBin, ["-cp", pluginJar, wrapperJava], workDir, env),
-    );
 
     let effectiveProjectRoot = projectRoot;
     if (/\s/.test(projectRoot) && !/\s/.test(workDir)) {
@@ -366,20 +189,26 @@ function generateMavenScipOnWindows(
       effectiveProjectRoot = junctionRoot;
     }
 
-    const propsContent = [
-      `pluginJar=${escapeJavaPropertyValue(pluginJar)}`,
-      `sourceRoot=${escapeJavaPropertyValue(effectiveProjectRoot)}`,
-      `targetRoot=${escapeJavaPropertyValue(targetRoot)}`,
-      `javacBin=${escapeJavaPropertyValue(javacBin)}`,
-    ].join("\n");
-    writeFileSync(join(workDir, "wrapper.properties"), propsContent, "utf8");
-
+    const wrapperScriptSrc = fileURLToPath(new URL("./javac-scip-wrapper.js", import.meta.url));
+    copyFileSync(wrapperScriptSrc, join(workDir, "javac-scip-wrapper.mjs"));
     const wrapperCmd = join(workDir, "javac-wrapper.cmd");
     writeFileSync(
       wrapperCmd,
-      `@echo off\r\n"${javaBin}" -cp "%~dp0.;%~dp0semanticdb-plugin.jar" CodemapJavacWrapper %*\r\n`,
+      `@echo off\r\n"${process.execPath}" "%~dp0javac-scip-wrapper.mjs" %*\r\n`,
       "utf8",
     );
+
+    const wrapperConfig: JavacWrapperConfig = {
+      javacBin,
+      pluginJar,
+      sourceRoot: effectiveProjectRoot,
+      targetRoot,
+      workDir,
+    };
+    const mavenEnv: NodeJS.ProcessEnv = {
+      ...env,
+      CODEMAP_SCIP_WRAPPER_CONFIG: JSON.stringify(wrapperConfig),
+    };
 
     const mvnwCmd = join(effectiveProjectRoot, "mvnw.cmd");
     const mvnCommand = existsSync(mvnwCmd) ? mvnwCmd : "mvn";
@@ -397,7 +226,7 @@ function generateMavenScipOnWindows(
           "test-compile",
         ],
         effectiveProjectRoot,
-        env,
+        mavenEnv,
       ),
     );
 
@@ -425,15 +254,10 @@ export function generateJavaScipIndex(
 ): void {
   ensureScipOutputDirectory(outputScipPath);
 
-  const customCommand = options.command ?? process.env.CODE_MAP_SCIP_JAVA_BIN;
-  const command = customCommand ?? "scip-java";
+  const command = options.command ?? process.env.CODE_MAP_SCIP_JAVA_BIN ?? "scip-java";
   const env = buildChildEnv();
 
-  if (
-    process.platform === "win32" &&
-    !customCommand &&
-    existsSync(join(projectRoot, "pom.xml"))
-  ) {
+  if (process.platform === "win32" && existsSync(join(projectRoot, "pom.xml"))) {
     generateMavenScipOnWindows(projectRoot, outputScipPath, command, env);
   } else {
     assertExecSucceeded(

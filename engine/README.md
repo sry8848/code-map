@@ -8,7 +8,7 @@
   ```powershell
   $env:PATH = "$env:NVM_HOME\v24.18.0;$env:PATH"
   ```
-- **Java 源码自动索引环境**（未显式传入 `--scip` 时需要）：JDK 17+、Maven / Gradle 以及 `scip-java`（可通过 Coursier 安装：`cs install --contrib scip-java`，或通过环境变量 `CODE_MAP_SCIP_JAVA_BIN` 指定可执行文件路径）。
+- **Java 源码自动索引环境**（未显式传入 `--scip` 时需要）：JDK 17+、Maven / Gradle 以及 `scip-java`（Windows 下请使用 `cs install --contrib scip-java` 安装兼容 NTFS 的 `0.12.3`；Linux/macOS 可使用 `0.12.x` 或 `org.scip-code:scip-java >= 0.13.0`；也可通过环境变量 `CODE_MAP_SCIP_JAVA_BIN` 指定可执行文件路径）。
 - 构建与测试：
   ```powershell
   npm ci

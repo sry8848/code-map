@@ -242,9 +242,7 @@ export function extractMethodGraph(
         hasBody,
         digest: null,
       });
-      if (hasBody) {
-        rawMethodSources.set(methodId, rawSlice);
-      }
+      rawMethodSources.set(methodId, rawSlice);
     }
   }
 
@@ -353,11 +351,10 @@ export function extractMethodGraph(
     }
   }
 
-  // 第 3 遍：排序生成稳定的 callEdges，并为所有有方法体的方法计算内容指纹 digest
+  // 第 3 遍：排序生成稳定的 callEdges，并为全部真实源码方法（含接口/抽象纯声明方法）计算内容指纹 digest
   const callEdges: CallEdge[] = [];
   for (const method of methodMap.values()) {
-    if (!method.hasBody) continue;
-    const rawCalls = rawCallsByCaller.get(method.methodId) ?? [];
+    const rawCalls = method.hasBody ? (rawCallsByCaller.get(method.methodId) ?? []) : [];
     rawCalls.sort(
       (a, b) =>
         compareRanges(a.range, b.range) ||

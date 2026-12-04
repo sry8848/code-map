@@ -9,17 +9,65 @@ import {
   type SupportedLanguage,
 } from "../analyzers/index.js";
 import { extractMethodGraph } from "../analyzers/java/scip-extractor.js";
+import {
+  ExplainService,
+  MAX_IO_FIELD_DEPTH,
+  validateMethodExplanation,
+  type CallKind,
+  type IoField,
+  type IoSection,
+  type MethodExplanation,
+  type MethodExplanationStep,
+  type PrepareOptions,
+  type PrepareResult,
+  type SaveExplanationItem,
+  type SaveResult,
+  type StepCallBinding,
+  type StepTone,
+} from "../explain/explain-service.js";
 import { MethodGraphQueryService } from "../graph/query-service.js";
+import {
+  buildMapData,
+  resolveDefaultTemplateDir,
+  writeMapOutput,
+  type MapBridge,
+  type MapCallOverride,
+  type MapData,
+  type MapSpec,
+  type MapSpecMethod,
+} from "../map/map-builder.js";
 import { MethodGraphStore, resolveDefaultDbPath } from "../storage/sqlite-store.js";
 
 export {
+  buildMapData,
+  ExplainService,
   extractMethodGraph,
   generateScipIndex,
   getLanguageAnalyzer,
+  MAX_IO_FIELD_DEPTH,
   MethodGraphQueryService,
   MethodGraphStore,
   resolveDefaultDbPath,
   resolveDefaultScipPath,
+  resolveDefaultTemplateDir,
+  validateMethodExplanation,
+  writeMapOutput,
+  type CallKind,
+  type IoField,
+  type IoSection,
+  type MapBridge,
+  type MapCallOverride,
+  type MapData,
+  type MapSpec,
+  type MapSpecMethod,
+  type MethodExplanation,
+  type MethodExplanationStep,
+  type PrepareOptions,
+  type PrepareResult,
+  type SaveExplanationItem,
+  type SaveResult,
+  type StepCallBinding,
+  type StepTone,
   type SupportedLanguage,
 };
 
@@ -27,9 +75,13 @@ const USAGE = `Usage:
   node dist/app/index.js rebuild  --project <dir> [--lang <java>] [--scip <index.scip>] [--db <graph.sqlite>] [--include-tests]
   node dist/app/index.js find     --project <dir> --query <keyword> [--limit <n>] [--db <graph.sqlite>]
   node dist/app/index.js subgraph --project <dir> --method <selector> [--depth <n>] [--db <graph.sqlite>]
-  node dist/app/index.js source   --project <dir> --method <selector> [--method <selector2> ...] [--db <graph.sqlite>]`;
+  node dist/app/index.js source   --project <dir> --method <selector> [--method <selector2> ...] [--db <graph.sqlite>]
+  node dist/app/index.js prepare   --project <dir> (--method <sel> ... | --input <methods.json | ->) [--force] [--db <graph.sqlite>]
+  node dist/app/index.js save      --project <dir> --input <explanations.json | -> [--db <graph.sqlite>]
+  node dist/app/index.js build-map --project <dir> --spec <map-spec.json | -> [--output <dir>] [--template <dir>] [--db <graph.sqlite>]`;
 
 export interface CliIo {
+  stdin?: string;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
@@ -41,6 +93,27 @@ function openExistingStore(dbPath: string): MethodGraphStore {
     );
   }
   return new MethodGraphStore(dbPath);
+}
+
+/** 从指定文件或标准输入读取并解析 JSON。 */
+function readJsonInput(pathOrDash: string, io: CliIo): unknown {
+  const json = pathOrDash === "-"
+    ? io.stdin ?? readFileSync(0, "utf8")
+    : readFileSync(pathOrDash, "utf8");
+  return JSON.parse(json);
+}
+
+/** 从重复的 --method 参数或 JSON 输入读取 prepare 的方法选择器。 */
+function readPrepareSelectors(methods: string[] | undefined, inputPath: string | undefined, io: CliIo): string[] {
+  if (methods?.length && inputPath) {
+    throw new Error('Command "prepare" accepts either "--method" or "--input".');
+  }
+  const selectors = inputPath ? readJsonInput(inputPath, io) : methods;
+  if (!Array.isArray(selectors) || selectors.length === 0
+    || !selectors.every((selector) => typeof selector === "string" && selector.trim())) {
+    throw new Error('Command "prepare" requires "--method" or "--input" with a non-empty array of method selectors.');
+  }
+  return selectors;
 }
 
 export function runCli(argv: readonly string[], io: CliIo = {}): number {
@@ -64,6 +137,11 @@ export function runCli(argv: readonly string[], io: CliIo = {}): number {
         db: { type: "string" },
         query: { type: "string" },
         method: { type: "string", multiple: true },
+        input: { type: "string" },
+        spec: { type: "string" },
+        output: { type: "string" },
+        template: { type: "string" },
+        force: { type: "boolean", default: false },
         depth: { type: "string" },
         limit: { type: "string" },
         "include-tests": { type: "boolean", default: false },
@@ -188,6 +266,68 @@ export function runCli(argv: readonly string[], io: CliIo = {}): number {
         } finally {
           store.close();
         }
+        return 0;
+      }
+
+      case "prepare": {
+        // 1. 读取方法选择器。
+        const selectors = readPrepareSelectors(parsed.values.method, parsed.values.input, io);
+
+        // 2. 查询缓存和待补交的方法解释。
+        const store = openExistingStore(dbPath);
+        try {
+          const svc = new ExplainService(store, projectRoot);
+          const prepared = svc.prepare(selectors, { force: parsed.values.force });
+          writeOut(JSON.stringify(prepared, null, 2));
+        } finally {
+          store.close();
+        }
+        return 0;
+      }
+
+      case "save": {
+        // 1. 读取待保存的解释批次。
+        const input = parsed.values.input;
+        if (!input) throw new Error('Missing required option "--input <explanations.json | ->".');
+        const items = readJsonInput(input, io);
+        if (!Array.isArray(items)) throw new Error('"--input" must contain a JSON array of explanations.');
+
+        // 2. 逐条保存解释，返回成功与失败明细。
+        const store = openExistingStore(dbPath);
+        try {
+          const svc = new ExplainService(store, projectRoot);
+          const saved = svc.save(items as SaveExplanationItem[]);
+          writeOut(JSON.stringify(saved, null, 2));
+          return saved.failed.length > 0 ? 1 : 0;
+        } finally {
+          store.close();
+        }
+      }
+
+      case "build-map": {
+        // 1. 读取地图配方。
+        const specPath = parsed.values.spec;
+        if (!specPath) throw new Error('Missing required option "--spec <map-spec.json | ->".');
+        const spec = readJsonInput(specPath, io);
+        if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+          throw new Error('"--spec" must contain a JSON object.');
+        }
+
+        // 2. 从底图和缓存拼装地图。
+        const store = openExistingStore(dbPath);
+        let mapData: MapData;
+        try {
+          mapData = buildMapData(store, projectRoot, spec as MapSpec);
+        } finally {
+          store.close();
+        }
+
+        // 3. 按输出选项返回地图数据或写出模板后的路径和统计。
+        const { output, template } = parsed.values;
+        const mapOutput = output
+          ? writeMapOutput(mapData, resolve(output), template ? resolve(template) : undefined)
+          : mapData;
+        writeOut(JSON.stringify(mapOutput, null, 2));
         return 0;
       }
 

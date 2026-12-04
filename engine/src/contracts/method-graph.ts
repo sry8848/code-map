@@ -18,7 +18,7 @@ export interface MethodNode {
   range: SourceRange;
   signature: string;
   hasBody: boolean;
-  /** hasBody 为 true 时计算 SHA-256 内容指纹；纯声明方法为 null */
+  /** 所有真实源码方法（含接口/抽象纯声明方法）的 SHA-256 内容指纹；手写测试夹具未计算时可为 null */
   digest: string | null;
 }
 

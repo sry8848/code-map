@@ -213,7 +213,7 @@ export class MethodGraphQueryService {
           method.filePath,
           method.range,
         );
-        if (method.hasBody) {
+        if (method.digest !== null) {
           const liveDigest = computeMethodDigest(rawSource, rawEdges);
           stale = liveDigest !== method.digest;
         }
