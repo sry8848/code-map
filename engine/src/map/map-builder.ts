@@ -1,7 +1,7 @@
 import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { MethodNode } from "../contracts/method-graph.js";
+import type { BlockNode } from "../contracts/block-graph.js";
 import type { CallKind, IoSection, MethodExplanation, StepTone } from "../explain/explain-service.js";
 import { MethodGraphQueryService } from "../graph/query-service.js";
 import type { MethodGraphStore } from "../storage/sqlite-store.js";
@@ -77,7 +77,7 @@ export interface MapData {
 }
 
 interface SelectedMethod {
-  method: MethodNode;
+  method: BlockNode;
   entry: boolean;
 }
 
@@ -130,8 +130,8 @@ function resolveSelection(query: MethodGraphQueryService, spec: MapSpec): Select
       throw new Error(`MapSpec.methods[${index}].method must be a non-empty string.`);
     }
     const method = query.resolveMethod(item.method);
-    const entry = item.entry === true || selected.get(method.methodId)?.entry === true;
-    selected.set(method.methodId, { method, entry });
+    const entry = item.entry === true || selected.get(method.blockId)?.entry === true;
+    selected.set(method.blockId, { method, entry });
   }
   const methods = [...selected.values()];
   if (!methods.some(({ entry }) => entry)) {
@@ -147,14 +147,14 @@ function readExplanations(store: MethodGraphStore, selected: SelectedMethod[]): 
 
   // 1. 按指纹读取缓存并记录缺失项。
   for (const selection of selected) {
-    const { digest, methodId } = selection.method;
-    const json = digest ? store.getExplanation(digest) : null;
-    if (json === null) {
-      missing.push(methodId);
+    const { blockId } = selection.method;
+    const explanation = store.getExplanation(selection.method);
+    if (explanation === null) {
+      missing.push(blockId);
       continue;
     }
     // save 已校验过解释，拼装时直接使用缓存。
-    explained.push({ ...selection, explanation: JSON.parse(json) as MethodExplanation });
+    explained.push({ ...selection, explanation });
   }
 
   // 2. 一次列全缺失项，便于批量 prepare 和 save。
@@ -251,28 +251,28 @@ function appendDirectory(
 /** 将静态方法及其解释转换为地图卡片，源码行号从 1 开始。 */
 function buildMethods(explained: ExplainedMethod[]): MapData["methods"] {
   return explained.map(({ method, entry, explanation }) => ({
-    id: method.methodId,
+    id: method.blockId,
     fileId: `file:${method.filePath}`,
     name: method.name,
-    signature: method.signature,
+    signature: method.signature ?? method.name,
     meaning: explanation.meaning,
     input: explanation.input,
     output: explanation.output,
     source: {
       path: method.filePath,
-      startLine: method.range.startLine + 1,
-      endLine: method.range.endLine + 1,
+      startLine: method.ranges[0].startLine + 1,
+      endLine: method.ranges.at(-1)!.endLine + 1,
     },
     defaultExpanded: entry,
     steps: explanation.steps.map(({ text, tone }, index) => ({
-      id: stepId(method.methodId, index + 1), text, tone,
+      id: stepId(method.blockId, index + 1), text, tone,
     })),
   }));
 }
 
 /** 用完整方法 ID 和从 1 开始的步骤序号生成步骤 ID。 */
-function stepId(methodId: string, index: number): string {
-  return `${methodId}::step-${index}`;
+function stepId(blockId: string, index: number): string {
+  return `${blockId}::step-${index}`;
 }
 
 /** 解析连线中的方法选择器，要求方法已经入选。 */
@@ -282,17 +282,17 @@ function resolveIncludedMethod(
   selector: string,
   field: string,
 ): ExplainedMethod {
-  const { methodId } = query.resolveMethod(selector);
-  const selection = included.get(methodId);
+  const { blockId } = query.resolveMethod(selector);
+  const selection = included.get(blockId);
   if (!selection) {
-    throw new Error(`${field}: method "${methodId}" is not included in MapSpec.methods.`);
+    throw new Error(`${field}: method "${blockId}" is not included in MapSpec.methods.`);
   }
   return selection;
 }
 
 /** 将源方法和静态边序号转换成覆盖表的键。 */
-function overrideKey(methodId: string, edgeIndex: number): string {
-  return `${methodId}\0${edgeIndex}`;
+function overrideKey(blockId: string, edgeIndex: number): string {
+  return `${blockId}\0${edgeIndex}`;
 }
 
 /** 校验调用覆盖并返回按源方法与边序号查找的目标 ID 列表。 */
@@ -313,9 +313,9 @@ function resolveOverrides(
       throw new Error(`${field}.targetMethods must be an array.`);
     }
     const targetIds = override.targetMethods.map((selector, targetIndex) =>
-      resolveIncludedMethod(query, included, selector, `${field}.targetMethods[${targetIndex}]`).method.methodId,
+      resolveIncludedMethod(query, included, selector, `${field}.targetMethods[${targetIndex}]`).method.blockId,
     );
-    targetsByEdge.set(overrideKey(source.method.methodId, override.edgeIndex), targetIds);
+    targetsByEdge.set(overrideKey(source.method.blockId, override.edgeIndex), targetIds);
   }
   return targetsByEdge;
 }
@@ -328,13 +328,13 @@ function buildCalls(
   explained: ExplainedMethod[],
 ): MapData["calls"] {
   // 1. 建立入选方法索引并解析显式调用覆盖。
-  const included = new Map(explained.map((item) => [item.method.methodId, item]));
+  const included = new Map(explained.map((item) => [item.method.blockId, item]));
   const overrides = resolveOverrides(query, included, spec.callOverrides ?? []);
   const calls: MapData["calls"] = [];
 
   // 2. 逐个步骤匹配静态调用边和对应的图内目标。
   for (const { method, explanation } of explained) {
-    const sourceMethodId = method.methodId;
+    const sourceMethodId = method.blockId;
     const edgesByIndex = new Map(store.getOutgoingCalls(sourceMethodId).map((edge) => [edge.edgeIndex, edge]));
     for (const [stepIndex, step] of explanation.steps.entries()) {
       for (const binding of step.calls ?? []) {
@@ -347,9 +347,9 @@ function buildCalls(
 
         // 空覆盖也有含义，会主动截断调用。直接入选的接口仍保留为目标。
         const targetIds = overrides.get(overrideKey(sourceMethodId, binding.edgeIndex))
-          ?? (included.has(edge.calleeMethodId)
-            ? [edge.calleeMethodId]
-            : store.getImplementationsOfBase(edge.calleeMethodId)
+          ?? (included.has(edge.calleeBlockId)
+            ? [edge.calleeBlockId]
+            : store.getImplementationsOfBase(edge.calleeBlockId)
                 .map(({ implMethodId }) => implMethodId)
                 .filter((implMethodId) => included.has(implMethodId)));
         for (const targetMethodId of targetIds) {
@@ -393,10 +393,10 @@ function resolveBridge(
 
   // 2. 生成挂到该步骤的跨岛连线。
   return {
-    id: `bridge:${index}:${source.methodId}->${target.methodId}`,
-    sourceMethodId: source.methodId,
-    sourceStepId: stepId(source.methodId, sourceStepIndex),
-    targetMethodId: target.methodId,
+    id: `bridge:${index}:${source.blockId}->${target.blockId}`,
+    sourceMethodId: source.blockId,
+    sourceStepId: stepId(source.blockId, sourceStepIndex),
+    targetMethodId: target.blockId,
     kind: "bridge",
     tag: bridge.tag?.trim() || "解耦触发",
     label,

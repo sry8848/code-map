@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
+import { computeBlockDigest } from "../dist/graph/block-source.js";
+import { DatabaseSync } from "node:sqlite";
 import { MethodGraphStore, resolveDefaultDbPath } from "../dist/storage/sqlite-store.js";
 
 test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full rebuilds, and rolls back on failure", () => {
@@ -17,21 +18,23 @@ test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full 
     assert.equal(readFileSync(gitignorePath, "utf8"), "*\n");
 
     const sampleGraphV1 = {
-      methods: [
+      blocks: [
         {
-          methodId: "demo/OrderService#place().",
+          kind: "method",
+          blockId: "demo/OrderService#place().",
           name: "place",
           filePath: "src/main/java/demo/OrderService.java",
-          range: { startLine: 2, startCol: 2, endLine: 2, endCol: 26 },
+          ranges: [{ startLine: 2, startCol: 2, endLine: 2, endCol: 26 }],
           signature: "String place(String sku)",
           hasBody: false,
-          digest: null,
+          digest: "decl",
         },
         {
-          methodId: "demo/OrderServiceImpl#place().",
+          kind: "method",
+          blockId: "demo/OrderServiceImpl#place().",
           name: "place",
           filePath: "src/main/java/demo/OrderServiceImpl.java",
-          range: { startLine: 5, startCol: 2, endLine: 9, endCol: 3 },
+          ranges: [{ startLine: 5, startCol: 2, endLine: 9, endCol: 3 }],
           signature: "public String place(String sku)",
           hasBody: true,
           digest: "digest-place-v1",
@@ -48,11 +51,11 @@ test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full 
     };
 
     store.rebuildStaticGraph(sampleGraphV1);
-    const cachedJson = JSON.stringify({ meaning: "下单主逻辑" });
-    store.saveExplanation("digest-place-v1", cachedJson);
+    const explanation = { meaning: "下单主逻辑", steps: [] };
+    store.saveExplanation(sampleGraphV1.blocks[1], explanation);
 
     assert.deepEqual(store.getStats(), {
-      methods: 2,
+      blocks: 2,
       callEdges: 0,
       implEdges: 1,
       explanations: 1,
@@ -60,10 +63,10 @@ test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full 
 
     // 全量刷新静态底图（只剩 1 个方法且行号平移），AI 缓存必须保留
     store.rebuildStaticGraph({
-      methods: [
+      blocks: [
         {
-          ...sampleGraphV1.methods[1],
-          range: { startLine: 25, startCol: 2, endLine: 29, endCol: 3 },
+          ...sampleGraphV1.blocks[1],
+          ranges: [{ startLine: 25, startCol: 2, endLine: 29, endCol: 3 }],
         },
       ],
       callEdges: [],
@@ -72,25 +75,85 @@ test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full 
     });
 
     assert.deepEqual(store.getStats(), {
-      methods: 1,
+      blocks: 1,
       callEdges: 0,
       implEdges: 0,
       explanations: 1,
     });
-    assert.equal(store.getExplanation("digest-place-v1"), cachedJson);
+    assert.deepEqual(store.getExplanation(store.getBlockById(sampleGraphV1.blocks[1].blockId)), explanation);
 
     // 主键冲突异常自动回滚
     assert.throws(() => {
       store.rebuildStaticGraph({
-        methods: [sampleGraphV1.methods[0], sampleGraphV1.methods[0]],
+        blocks: [sampleGraphV1.blocks[0], sampleGraphV1.blocks[0]],
         callEdges: [],
         implEdges: [],
         skippedMissingFiles: [],
       });
     });
-    assert.equal(store.getStats().methods, 1);
+    assert.equal(store.getStats().blocks, 1);
   } finally {
     store.close();
     rmSync(projectDir, { recursive: true, force: true });
   }
+});
+
+test("顶层片段独立平移时复用解释，源码、调用目标或块身份变化时不复用", (t) => {
+  const store = new MethodGraphStore(":memory:");
+  t.after(() => store.close());
+  const blockId = "app.ts";
+  const sources = ["init();", "start();"];
+  const edge = {
+    callerBlockId: blockId, calleeBlockId: "start", edgeIndex: 0,
+    rangeIndex: 1, relLine: 0, line: 9, startCol: 0, endCol: 5,
+  };
+  const block = {
+    kind: "code", blockId, filePath: "app.ts", name: "启动",
+    ranges: [
+      { startLine: 0, startCol: 0, endLine: 0, endCol: 7 },
+      { startLine: 9, startCol: 0, endLine: 9, endCol: 8 },
+    ],
+    digest: computeBlockDigest(blockId, sources, [edge]),
+  };
+  const graph = { blocks: [block], callEdges: [edge], implEdges: [], skippedMissingFiles: [] };
+  store.rebuildStaticGraph(graph);
+  const steps = [
+    { text: "初始化", tone: "normal", startLine: 1, endLine: 1 },
+    { text: "启动", tone: "normal", startLine: 10, endLine: 10 },
+  ];
+  store.saveExplanation(block, { meaning: "启动应用", steps });
+  assert.throws(() => store.saveExplanation(block, { steps: [{ startLine: 1, endLine: 10 }] }), RangeError);
+
+  const movedEdge = { ...edge, line: 109 };
+  const moved = {
+    ...block,
+    ranges: [block.ranges[0], { ...block.ranges[1], startLine: 109, endLine: 109 }],
+    digest: computeBlockDigest(blockId, sources, [movedEdge]),
+  };
+  store.rebuildStaticGraph({ ...graph, blocks: [moved], callEdges: [movedEdge] });
+  const current = store.getBlockById(blockId);
+  assert.equal(current.cached, true);
+  assert.equal(current.kind, "code");
+  assert.deepEqual(store.getOutgoingCalls(blockId), [movedEdge]);
+  assert.deepEqual(store.getExplanation(current).steps, [steps[0], { ...steps[1], startLine: 110, endLine: 110 }]);
+
+  assert.notEqual(computeBlockDigest("other.ts", sources, [edge]), block.digest);
+  assert.notEqual(computeBlockDigest(blockId, sources, [{ ...edge, calleeBlockId: "other" }]), block.digest);
+  const changed = { ...block, digest: computeBlockDigest(blockId, ["setup();", "start();"], [edge]) };
+  store.rebuildStaticGraph({ ...graph, blocks: [changed] });
+  assert.equal(store.getBlockById(blockId).cached, false);
+  assert.equal(store.getExplanation(changed), null);
+});
+
+test("新库使用独立路径，指定旧库时保留原表和内容", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-legacy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.equal(resolveDefaultDbPath(root), join(root, ".code-map", "blocks.sqlite"));
+  const path = join(root, "graph.sqlite");
+  const old = new DatabaseSync(path);
+  old.exec("CREATE TABLE methods (name TEXT); INSERT INTO methods VALUES ('run');");
+  old.close();
+  const before = readFileSync(path);
+  assert.throws(() => new MethodGraphStore(path), /Legacy/);
+  assert.deepEqual(readFileSync(path), before);
 });

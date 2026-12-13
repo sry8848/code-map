@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { computeBlockDigest, loadSourceBuffer, sliceSourceByRange, type SourceFileBuffer } from "../../graph/block-source.js";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fromBinary } from "@bufbuild/protobuf";
 import {
@@ -10,79 +10,15 @@ import {
 } from "@scip-code/scip";
 import type {
   CallEdge,
-  ExtractedMethodGraph,
+  ExtractedBlockGraph,
   ImplEdge,
-  MethodNode,
+  BlockNode,
   SourceRange,
-} from "../../contracts/method-graph.js";
+} from "../../contracts/block-graph.js";
 
 export interface ExtractOptions {
   /** 是否纳入 src/test/ 下的测试源码，默认 false */
   includeTests?: boolean;
-}
-
-interface SourceFileBuffer {
-  text: string;
-  lineStarts: number[];
-  lineLengths: number[];
-}
-
-function loadSourceBuffer(absPath: string): SourceFileBuffer {
-  const text = readFileSync(absPath, "utf8");
-  const lineStarts = [0];
-  const lineLengths: number[] = [];
-  for (const match of text.matchAll(/\r?\n/g)) {
-    const idx = match.index!;
-    lineLengths.push(idx - lineStarts[lineStarts.length - 1]);
-    lineStarts.push(idx + match[0].length);
-  }
-  lineLengths.push(text.length - lineStarts[lineStarts.length - 1]);
-  return { text, lineStarts, lineLengths };
-}
-
-/** 按 0-based 左闭右开 SourceRange 精确切出原始源码片段。 */
-export function sliceSourceByRange(buf: SourceFileBuffer, range: SourceRange): string {
-  const { text, lineStarts, lineLengths } = buf;
-  const { startLine, startCol, endLine, endCol } = range;
-  if (
-    lineLengths[startLine] === undefined ||
-    lineLengths[endLine] === undefined ||
-    startCol < 0 ||
-    startCol > lineLengths[startLine] ||
-    endCol < 0 ||
-    endCol > lineLengths[endLine] ||
-    endLine < startLine ||
-    (endLine === startLine && endCol < startCol)
-  ) {
-    throw new Error(
-      `SCIP range out of bounds: [${startLine}:${startCol} - ${endLine}:${endCol}]`,
-    );
-  }
-  return text.slice(lineStarts[startLine] + startCol, lineStarts[endLine] + endCol);
-}
-
-/** 直接从磁盘文件按 SourceRange 读取方法源码。 */
-export function readMethodSourceFromDisk(
-  projectRoot: string,
-  filePath: string,
-  range: SourceRange,
-): string {
-  const buf = loadSourceBuffer(join(projectRoot, filePath));
-  return sliceSourceByRange(buf, range);
-}
-
-/** 计算方法内容寻址指纹（行号平移与 CRLF/LF 差异均不影响结果）。 */
-export function computeMethodDigest(
-  rawMethodSource: string,
-  orderedCalls: ReadonlyArray<{ relLine: number; calleeMethodId: string }>,
-): string {
-  const normalizedSource = rawMethodSource.replace(/\r\n/g, "\n");
-  const payload = JSON.stringify({
-    v: 1,
-    src: normalizedSource,
-    calls: orderedCalls.map((c) => [c.relLine, c.calleeMethodId]),
-  });
-  return createHash("sha256").update(payload).digest("hex");
 }
 
 function readRange(
@@ -155,13 +91,13 @@ function extractOwnerTypeSymbol(methodSymbol: string): string | null {
 }
 
 /**
- * 从二进制 index.scip 与本地源码提取全项目静态方法底图（methods / callEdges / implEdges）。
+ * 从二进制 index.scip 与本地源码提取全项目静态方法底图（blocks / callEdges / implEdges）。
  */
 export function extractMethodGraph(
   scipBytes: Uint8Array,
   projectRoot: string,
   options: ExtractOptions = {},
-): ExtractedMethodGraph {
+): ExtractedBlockGraph {
   const index = fromBinary(IndexSchema, scipBytes);
   const includeTests = options.includeTests ?? false;
 
@@ -195,7 +131,7 @@ export function extractMethodGraph(
     validDocs.push({ relPath, doc });
   }
 
-  const methodMap = new Map<string, MethodNode>();
+  const methodMap = new Map<string, BlockNode>();
   const rawMethodSources = new Map<string, string>();
 
   // 第 1 遍：提取全部真实源码方法节点（剔除 Lombok 合成方法与无源码默认构造器）
@@ -227,22 +163,23 @@ export function extractMethodGraph(
         continue;
       }
 
-      const methodId = normalizeSymbol(occ.symbol, relPath);
+      const blockId = normalizeSymbol(occ.symbol, relPath);
       const name = sliceSourceByRange(buf, nameRange).trim();
       const symInfo = symInfoMap.get(occ.symbol);
       const fallbackSig = rawSlice.split(/\r?\n/)[0]?.trim() ?? name;
       const signature = symInfo?.signatureDocumentation?.text?.trim() || fallbackSig;
 
-      methodMap.set(methodId, {
-        methodId,
+      methodMap.set(blockId, {
+        blockId,
         name,
         filePath: relPath,
-        range: encRange,
+        kind: "method",
+        ranges: [encRange],
         signature,
         hasBody,
-        digest: null,
+        digest: "",
       });
-      rawMethodSources.set(methodId, rawSlice);
+      rawMethodSources.set(blockId, rawSlice);
     }
   }
 
@@ -264,7 +201,7 @@ export function extractMethodGraph(
 
   // 第 2 遍：仅收集方向为“基方法 -> 子类实现方法”且两端均属本项目的实现边，并归属项目内方法调用边
   const implEdgeMap = new Map<string, ImplEdge>();
-  const bodyMethodsByFile = new Map<string, MethodNode[]>();
+  const bodyMethodsByFile = new Map<string, BlockNode[]>();
   for (const m of methodMap.values()) {
     if (!m.hasBody) continue;
     const list = bodyMethodsByFile.get(m.filePath) ?? [];
@@ -274,7 +211,7 @@ export function extractMethodGraph(
 
   const rawCallsByCaller = new Map<
     string,
-    Array<{ calleeMethodId: string; range: SourceRange }>
+    Array<{ calleeBlockId: string; range: SourceRange }>
   >();
 
   for (const { relPath, doc } of validDocs) {
@@ -334,57 +271,58 @@ export function extractMethodGraph(
       const refRange = readRange(occ.typedRange, occ.range);
       if (!refRange) continue;
 
-      let owner: MethodNode | undefined;
+      let owner: BlockNode | undefined;
       for (const candidate of fileBodyMethods) {
         if (
-          containsRange(candidate.range, refRange) &&
-          (!owner || containsRange(owner.range, candidate.range))
+          containsRange(candidate.ranges[0], refRange) &&
+          (!owner || containsRange(owner.ranges[0], candidate.ranges[0]))
         ) {
           owner = candidate;
         }
       }
       if (!owner) continue;
 
-      const list = rawCallsByCaller.get(owner.methodId) ?? [];
-      list.push({ calleeMethodId: targetId, range: refRange });
-      rawCallsByCaller.set(owner.methodId, list);
+      const list = rawCallsByCaller.get(owner.blockId) ?? [];
+      list.push({ calleeBlockId: targetId, range: refRange });
+      rawCallsByCaller.set(owner.blockId, list);
     }
   }
 
   // 第 3 遍：排序生成稳定的 callEdges，并为全部真实源码方法（含接口/抽象纯声明方法）计算内容指纹 digest
   const callEdges: CallEdge[] = [];
   for (const method of methodMap.values()) {
-    const rawCalls = method.hasBody ? (rawCallsByCaller.get(method.methodId) ?? []) : [];
+    const rawCalls = method.hasBody ? (rawCallsByCaller.get(method.blockId) ?? []) : [];
     rawCalls.sort(
       (a, b) =>
         compareRanges(a.range, b.range) ||
-        a.calleeMethodId.localeCompare(b.calleeMethodId),
+        a.calleeBlockId.localeCompare(b.calleeBlockId),
     );
 
     const methodEdges: CallEdge[] = rawCalls.map((item, idx) => ({
-      callerMethodId: method.methodId,
+      callerBlockId: method.blockId,
       edgeIndex: idx,
-      calleeMethodId: item.calleeMethodId,
-      relLine: item.range.startLine - method.range.startLine,
+      calleeBlockId: item.calleeBlockId,
+      rangeIndex: 0,
+      relLine: item.range.startLine - method.ranges[0].startLine,
       line: item.range.startLine,
       startCol: item.range.startCol,
       endCol: item.range.endCol,
     }));
     callEdges.push(...methodEdges);
 
-    const rawSource = rawMethodSources.get(method.methodId)!;
-    method.digest = computeMethodDigest(rawSource, methodEdges);
+    const rawSource = rawMethodSources.get(method.blockId)!;
+    method.digest = computeBlockDigest(method.blockId, [rawSource], methodEdges);
   }
 
   const methods = [...methodMap.values()].sort(
     (a, b) =>
       a.filePath.localeCompare(b.filePath) ||
-      compareRanges(a.range, b.range) ||
-      a.methodId.localeCompare(b.methodId),
+      compareRanges(a.ranges[0], b.ranges[0]) ||
+      a.blockId.localeCompare(b.blockId),
   );
   callEdges.sort(
     (a, b) =>
-      a.callerMethodId.localeCompare(b.callerMethodId) || a.edgeIndex - b.edgeIndex,
+      a.callerBlockId.localeCompare(b.callerBlockId) || a.edgeIndex - b.edgeIndex,
   );
   const implEdges = [...implEdgeMap.values()].sort(
     (a, b) =>
@@ -393,5 +331,5 @@ export function extractMethodGraph(
   );
   const skippedMissingFiles = [...skippedMissing].sort();
 
-  return { methods, callEdges, implEdges, skippedMissingFiles };
+  return { blocks: methods, callEdges, implEdges, skippedMissingFiles };
 }

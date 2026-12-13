@@ -1,25 +1,18 @@
-import {
-  computeMethodDigest,
-  readMethodSourceFromDisk,
-} from "../analyzers/java/scip-extractor.js";
-import type { CallEdge, ImplEdge, MethodNode } from "../contracts/method-graph.js";
-import type { MethodGraphStore } from "../storage/sqlite-store.js";
-
-export interface MethodWithCacheState extends MethodNode {
-  cached: boolean;
-}
+import { computeBlockDigest, readBlockSources } from "./block-source.js";
+import type { CallEdge, ImplEdge } from "../contracts/block-graph.js";
+import type { MethodGraphStore, StoredBlock } from "../storage/sqlite-store.js";
 
 export interface SubgraphView {
-  rootMethodId: string;
+  rootBlockId: string;
   /** root 方法的直接上游调用者（1-based 文件行号） */
   callers: Array<{
-    callerMethodId: string;
+    callerBlockId: string;
     callerName: string;
     callerFilePath: string;
     line: number;
   }>;
   /** root 自身及向下 depth 层可达的全部项目方法（含接口声明与具体实现方法） */
-  methods: MethodWithCacheState[];
+  blocks: StoredBlock[];
   /** 可达子图内的全部调用边 */
   callEdges: CallEdge[];
   /** 可达子图内的全部项目接口实现边 */
@@ -27,7 +20,7 @@ export interface SubgraphView {
 }
 
 export interface MethodSourceSlice {
-  method: MethodNode;
+  method: StoredBlock;
   cached: boolean;
   /** 若磁盘当前文件内容与库中记录的 digest 不一致（或文件缺失/行号越界），为 true */
   stale: boolean;
@@ -39,8 +32,9 @@ export interface MethodSourceSlice {
   calls: Array<{
     edgeIndex: number;
     line: number;
+    rangeIndex: number;
     relLine: number;
-    calleeMethodId: string;
+    calleeBlockId: string;
     calleeSignature: string;
   }>;
 }
@@ -55,12 +49,12 @@ export class MethodGraphQueryService {
   ) {}
 
   /**
-   * 将完整 SCIP methodId 或简写（如 `CmsPortalController#mobileHome`、`pkg.Class.method`）解析为唯一 MethodNode。
+   * 将完整 SCIP blockId 或简写（如 `CmsPortalController#mobileHome`、`pkg.Class.method`）解析为唯一 StoredBlock。
    * 未找到或存在同名/重载歧义时直接抛错列出候选，绝不盲猜。
    */
-  resolveMethod(selector: string): MethodNode {
+  resolveMethod(selector: string): StoredBlock {
     const trimmed = selector.trim();
-    const exact = this.store.getMethodById(trimmed);
+    const exact = this.store.getBlockById(trimmed);
     if (exact) return exact;
 
     // 统一将点分隔转为 SCIP 描述符路径：net.a.Foo#bar 或 Foo.bar -> .../Foo#bar
@@ -81,7 +75,7 @@ export class MethodGraphQueryService {
     const candidates = this.store
       .findMethodsByDescriptorPrefix(descriptorPrefix)
       .filter((m) => {
-        const prefix = m.methodId.slice(0, m.methodId.lastIndexOf("("));
+        const prefix = m.blockId.slice(0, m.blockId.lastIndexOf("("));
         return (
           prefix.endsWith(`/${descriptorPrefix}`) ||
           prefix.endsWith(` ${descriptorPrefix}`) ||
@@ -94,7 +88,7 @@ export class MethodGraphQueryService {
       throw new Error(`Method not found for selector "${selector}"`);
     }
     const candidateLines = candidates
-      .map((c) => `  - ${c.methodId} (${c.filePath}:${c.range.startLine + 1})`)
+      .map((c) => `  - ${c.blockId} (${c.filePath}:${c.ranges[0].startLine + 1})`)
       .join("\n");
     throw new Error(
       `Ambiguous method selector "${selector}" matched ${candidates.length} methods:\n${candidateLines}`,
@@ -102,13 +96,8 @@ export class MethodGraphQueryService {
   }
 
   /** 1. 按方法名、类名、路径或注解片段查找候选方法（字典定位）。 */
-  findMethods(keyword: string, limit: number = 30): MethodWithCacheState[] {
-    const list = this.store.findMethods(keyword, limit);
-    const cachedSet = this.store.getCachedDigestSet(list.map((m) => m.digest));
-    return list.map((m) => ({
-      ...m,
-      cached: m.digest !== null && cachedSet.has(m.digest),
-    }));
+  findMethods(keyword: string, limit: number = 30): StoredBlock[] {
+    return this.store.findMethods(keyword, limit);
   }
 
   /**
@@ -122,64 +111,59 @@ export class MethodGraphQueryService {
     const root = this.resolveMethod(selector);
 
     // 直接上游调用者
-    const incoming = this.store.getIncomingCalls(root.methodId);
+    const incoming = this.store.getIncomingCalls(root.blockId);
     const callers = incoming.map((edge) => {
-      const callerNode = this.store.getMethodById(edge.callerMethodId);
+      const callerNode = this.store.getBlockById(edge.callerBlockId);
       return {
-        callerMethodId: edge.callerMethodId,
-        callerName: callerNode?.name ?? edge.callerMethodId,
+        callerBlockId: edge.callerBlockId,
+        callerName: callerNode?.name ?? edge.callerBlockId,
         callerFilePath: callerNode?.filePath ?? "",
         line: edge.line + 1,
       };
     });
 
-    const nodeMap = new Map<string, MethodNode>([[root.methodId, root]]);
-    const minHopByMethod = new Map<string, number>([[root.methodId, 0]]);
+    const nodeMap = new Map<string, StoredBlock>([[root.blockId, root]]);
+    const minHopByMethod = new Map<string, number>([[root.blockId, 0]]);
     const collectedCallEdges = new Map<string, CallEdge>();
     const collectedImplEdges = new Map<string, ImplEdge>();
-    const queue: Array<{ methodId: string; hop: number }> = [
-      { methodId: root.methodId, hop: 0 },
+    const queue: Array<{ blockId: string; hop: number }> = [
+      { blockId: root.blockId, hop: 0 },
     ];
 
     const enqueue = (targetId: string, nextHop: number): void => {
-      const targetNode = nodeMap.get(targetId) ?? this.store.getMethodById(targetId);
+      const targetNode = nodeMap.get(targetId) ?? this.store.getBlockById(targetId);
       if (!targetNode) return;
       nodeMap.set(targetId, targetNode);
 
       const prevHop = minHopByMethod.get(targetId);
       if (prevHop === undefined || nextHop < prevHop) {
         minHopByMethod.set(targetId, nextHop);
-        queue.push({ methodId: targetId, hop: nextHop });
+        queue.push({ blockId: targetId, hop: nextHop });
       }
     };
 
     while (queue.length > 0) {
-      const { methodId, hop } = queue.shift()!;
+      const { blockId, hop } = queue.shift()!;
 
       // 若当前节点是项目接口/基方法，其实现方法作为同一逻辑层一并穿透
-      for (const impl of this.store.getImplementationsOfBase(methodId)) {
+      for (const impl of this.store.getImplementationsOfBase(blockId)) {
         collectedImplEdges.set(`${impl.baseMethodId}\0${impl.implMethodId}`, impl);
         enqueue(impl.implMethodId, hop);
       }
 
       if (hop >= depth) continue;
 
-      for (const call of this.store.getOutgoingCalls(methodId)) {
-        collectedCallEdges.set(`${call.callerMethodId}#${call.edgeIndex}`, call);
-        enqueue(call.calleeMethodId, hop + 1);
+      for (const call of this.store.getOutgoingCalls(blockId)) {
+        collectedCallEdges.set(`${call.callerBlockId}#${call.edgeIndex}`, call);
+        enqueue(call.calleeBlockId, hop + 1);
       }
     }
 
-    const methodsList = [...nodeMap.values()];
-    const cachedSet = this.store.getCachedDigestSet(methodsList.map((m) => m.digest));
 
     return {
-      rootMethodId: root.methodId,
+      rootBlockId: root.blockId,
       callers,
-      methods: methodsList.map((m) => ({
-        ...m,
-        cached: m.digest !== null && cachedSet.has(m.digest),
-      })),
+      blocks: [...nodeMap.values()],
       callEdges: [...collectedCallEdges.values()],
       implEdges: [...collectedImplEdges.values()],
     };
@@ -190,54 +174,43 @@ export class MethodGraphQueryService {
    */
   getMethodSources(selectors: readonly string[]): MethodSourceSlice[] {
     const methods = selectors.map((sel) => this.resolveMethod(sel));
-    const cachedSet = this.store.getCachedDigestSet(methods.map((m) => m.digest));
 
     return methods.map((method) => {
-      const rawEdges = this.store.getOutgoingCalls(method.methodId);
+      const rawEdges = this.store.getOutgoingCalls(method.blockId);
       const calls = rawEdges.map((edge) => {
-        const callee = this.store.getMethodById(edge.calleeMethodId);
+        const callee = this.store.getBlockById(edge.calleeBlockId);
         return {
           edgeIndex: edge.edgeIndex,
           line: edge.line + 1,
+          rangeIndex: edge.rangeIndex,
           relLine: edge.relLine,
-          calleeMethodId: edge.calleeMethodId,
-          calleeSignature: callee?.signature ?? edge.calleeMethodId,
+          calleeBlockId: edge.calleeBlockId,
+          calleeSignature: callee?.signature ?? edge.calleeBlockId,
         };
       });
 
-      let rawSource: string | null = null;
+      let numberedSource: string | null = null;
       let stale = false;
       try {
-        rawSource = readMethodSourceFromDisk(
-          this.projectRoot,
-          method.filePath,
-          method.range,
-        );
-        if (method.digest !== null) {
-          const liveDigest = computeMethodDigest(rawSource, rawEdges);
-          stale = liveDigest !== method.digest;
-        }
+        // 1. 分段核对源码，跳过片段之间的其他方法。
+        const sources = readBlockSources(this.projectRoot, method.filePath, method.ranges);
+        stale = computeBlockDigest(method.blockId, sources, rawEdges) !== method.digest;
+
+        // 2. 现有 source 命令按每个片段真实的起始行编号。
+        numberedSource = sources.map((source, index) => {
+          const firstLine = method.ranges[index].startLine + 1;
+          return source.split(/\r?\n/).map((line, i) => `${firstLine + i}: ${line}`).join("\n");
+        }).join("\n");
       } catch {
         stale = true;
-        rawSource = null;
       }
-
-      const startLine1Based = method.range.startLine + 1;
-      const endLine1Based = method.range.endLine + 1;
-      const numberedSource =
-        rawSource === null
-          ? null
-          : rawSource
-              .split(/\r?\n/)
-              .map((lineText, idx) => `${startLine1Based + idx}: ${lineText}`)
-              .join("\n");
 
       return {
         method,
-        cached: method.digest !== null && cachedSet.has(method.digest),
+        cached: method.cached,
         stale,
-        startLine: startLine1Based,
-        endLine: endLine1Based,
+        startLine: method.ranges[0].startLine + 1,
+        endLine: method.ranges.at(-1)!.endLine + 1,
         numberedSource,
         calls,
       };

@@ -157,10 +157,10 @@ public class OrderController {
     assert.equal(rebuildRes.language, "java");
     assert.equal(rebuildRes.generatedScip, true);
     assert.equal(existsSync(join(projectDir, ".code-map", "index.scip")), true);
-    assert.equal(existsSync(join(projectDir, ".code-map", "graph.sqlite")), true);
+    assert.equal(existsSync(join(projectDir, ".code-map", "blocks.sqlite")), true);
     assert.equal(readFileSync(join(projectDir, ".code-map", ".gitignore"), "utf8"), "*\n");
     // OrderService#placeOrder, OrderServiceImpl#<init> (隐式构造器会被过滤), OrderServiceImpl#placeOrder, OrderServiceImpl#normalizeItem, OrderController#<init>, OrderController#create
-    assert.equal(rebuildRes.stats.methods, 5);
+    assert.equal(rebuildRes.stats.blocks, 5);
     assert.equal(rebuildRes.stats.implEdges, 1);
     assert.equal(rebuildRes.stats.callEdges, 2);
 
@@ -180,7 +180,7 @@ public class OrderController {
     );
     assert.equal(subCode, 0, `subgraph failed: ${errLogs.join("\n")}`);
     const subRes = JSON.parse(outLogs.join("\n"));
-    const methodNames = subRes.methods.map((m) => `${m.filePath}:${m.name}`).sort();
+    const methodNames = subRes.blocks.map((m) => `${m.filePath}:${m.name}`).sort();
     assert.deepEqual(methodNames, [
       "src/main/java/com/example/order/OrderController.java:create",
       "src/main/java/com/example/order/OrderService.java:placeOrder",

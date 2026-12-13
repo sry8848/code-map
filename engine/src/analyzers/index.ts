@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { ExtractedMethodGraph } from "../contracts/method-graph.js";
+import type { ExtractedBlockGraph } from "../contracts/block-graph.js";
 import { extractMethodGraph, type ExtractOptions } from "./java/scip-extractor.js";
 import { generateJavaScipIndex, type ScipIndexOptions } from "./java/scip-indexer.js";
 
@@ -18,7 +18,7 @@ export type MethodGraphExtractor = (
   scipBytes: Uint8Array,
   projectRoot: string,
   options?: ExtractOptions,
-) => ExtractedMethodGraph;
+) => ExtractedBlockGraph;
 
 export interface LanguageAnalyzer {
   readonly indexScip: ScipIndexer;

@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { computeMethodDigest, extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
+import { computeBlockDigest } from "../dist/graph/block-source.js";
+import { extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
 import { MethodGraphQueryService } from "../dist/graph/query-service.js";
 import { MethodGraphStore } from "../dist/storage/sqlite-store.js";
 
@@ -33,25 +34,27 @@ test("Step 3 unit: ambiguity check & stale source detection when file is modifie
   try {
     const id1 = "scip-java maven demo 1.0 demo/Calc#run().";
     const id2 = "scip-java maven demo 1.0 demo/Calc#run(+1).";
-    const digest1 = computeMethodDigest(run1Body, []);
-    const digest2 = computeMethodDigest(run2Body, []);
+    const digest1 = computeBlockDigest(id1, [run1Body], []);
+    const digest2 = computeBlockDigest(id2, [run2Body], []);
 
     store.rebuildStaticGraph({
-      methods: [
+      blocks: [
         {
-          methodId: id1,
+          kind: "method",
+          blockId: id1,
           name: "run",
           filePath,
-          range: { startLine: 2, startCol: 0, endLine: 4, endCol: 3 },
+          ranges: [{ startLine: 2, startCol: 0, endLine: 4, endCol: 3 }],
           signature: "public int run(int x)",
           hasBody: true,
           digest: digest1,
         },
         {
-          methodId: id2,
+          kind: "method",
+          blockId: id2,
           name: "run",
           filePath,
-          range: { startLine: 5, startCol: 0, endLine: 7, endCol: 3 },
+          ranges: [{ startLine: 5, startCol: 0, endLine: 7, endCol: 3 }],
           signature: "public int run(int x, int y)",
           hasBody: true,
           digest: digest2,
@@ -61,7 +64,7 @@ test("Step 3 unit: ambiguity check & stale source detection when file is modifie
       implEdges: [],
       skippedMissingFiles: [],
     });
-    store.saveExplanation(digest1, JSON.stringify({ meaning: "加一" }));
+    store.saveExplanation(store.getBlockById(id1), { meaning: "加一", steps: [] });
 
     const svc = new MethodGraphQueryService(store, dir);
 
@@ -105,7 +108,7 @@ test(
 
       // 2. getSubgraph(depth=4)：从 CmsPortalController#mobileHome 一把拉出完整 11 个可达方法（含接口实现与自递归 buildChildren）
       const sub = svc.getSubgraph("CmsPortalController#mobileHome", 4);
-      assert.equal(sub.methods.length, 11);
+      assert.equal(sub.blocks.length, 11);
       assert.equal(sub.implEdges.length, 4);
       // 7 条调用边：mobileHome 4 条 + tree->makeTree + makeTree->buildChildren + buildChildren->buildChildren 自递归
       assert.equal(sub.callEdges.length, 7);

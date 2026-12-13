@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { computeMethodDigest } from "../dist/analyzers/java/scip-extractor.js";
+import { computeBlockDigest } from "../dist/graph/block-source.js";
 import { ExplainService } from "../dist/explain/explain-service.js";
 import { MethodGraphStore } from "../dist/storage/sqlite-store.js";
 
@@ -60,55 +60,58 @@ function setupFixture() {
 
   const createCalls = [
     {
-      callerMethodId: idCreate,
+      callerBlockId: idCreate,
       edgeIndex: 0,
-      calleeMethodId: idValidate,
-      relLine: 1,
+      calleeBlockId: idValidate,
+      rangeIndex: 0, relLine: 1,
       line: 3,
       startCol: 4,
       endCol: 12,
     },
     {
-      callerMethodId: idCreate,
+      callerBlockId: idCreate,
       edgeIndex: 1,
-      calleeMethodId: idSelect,
-      relLine: 2,
+      calleeBlockId: idSelect,
+      rangeIndex: 0, relLine: 2,
       line: 4,
       startCol: 18,
       endCol: 29,
     },
   ];
 
-  const digestCreate = computeMethodDigest(createBody, createCalls);
-  const digestValidate = computeMethodDigest(validateBody, []);
-  const digestSelect = computeMethodDigest(selectDecl, []);
+  const digestCreate = computeBlockDigest(idCreate, [createBody], createCalls);
+  const digestValidate = computeBlockDigest(idValidate, [validateBody], []);
+  const digestSelect = computeBlockDigest(idSelect, [selectDecl], []);
 
   const store = new MethodGraphStore(":memory:");
   store.rebuildStaticGraph({
-    methods: [
+    blocks: [
       {
-        methodId: idCreate,
+        kind: "method",
+        blockId: idCreate,
         name: "create",
         filePath: ctrlPath,
-        range: { startLine: 2, startCol: 0, endLine: 5, endCol: 3 },
+        ranges: [{ startLine: 2, startCol: 0, endLine: 5, endCol: 3 }],
         signature: "public OrderVO create(String sku)",
         hasBody: true,
         digest: digestCreate,
       },
       {
-        methodId: idValidate,
+        kind: "method",
+        blockId: idValidate,
         name: "validate",
         filePath: ctrlPath,
-        range: { startLine: 6, startCol: 0, endLine: 8, endCol: 3 },
+        ranges: [{ startLine: 6, startCol: 0, endLine: 8, endCol: 3 }],
         signature: "private void validate(String sku)",
         hasBody: true,
         digest: digestValidate,
       },
       {
-        methodId: idSelect,
+        kind: "method",
+        blockId: idSelect,
         name: "selectBySku",
         filePath: mapperPath,
-        range: { startLine: 2, startCol: 0, endLine: 2, endCol: 34 },
+        ranges: [{ startLine: 2, startCol: 0, endLine: 2, endCol: 34 }],
         signature: "OrderVO selectBySku(String sku)",
         hasBody: false,
         digest: digestSelect,
@@ -146,10 +149,10 @@ test("Stage 2 unit: prepare splits pending/cached (returning full original expla
     ]);
     assert.equal(prep1.cached.length, 0);
     assert.equal(prep1.pending.length, 2);
-    assert.equal(prep1.pending[0].methodId, fx.idCreate);
+    assert.equal(prep1.pending[0].blockId, fx.idCreate);
     assert.equal(prep1.pending[0].calls.length, 2);
     assert.match(prep1.pending[0].numberedSource, /3:\s+public OrderVO create/);
-    assert.equal(prep1.pending[1].methodId, fx.idSelect);
+    assert.equal(prep1.pending[1].blockId, fx.idSelect);
     assert.equal(prep1.pending[1].hasBody, false);
 
     // 2. 保存 create（含 3 层对称 DTO 嵌套与 1 条未引用 edgeIndex 提醒）和纯声明 Mapper 方法
@@ -217,7 +220,7 @@ test("Stage 2 unit: prepare splits pending/cached (returning full original expla
     ]);
     assert.equal(prep2.cached.length, 2);
     assert.equal(prep2.pending.length, 1);
-    assert.equal(prep2.pending[0].methodId, fx.idValidate);
+    assert.equal(prep2.pending[0].blockId, fx.idValidate);
     assert.deepEqual(prep2.cached[0].explanation, createExplanation);
     assert.deepEqual(prep2.cached[1].explanation, mapperExplanation);
 
@@ -225,7 +228,7 @@ test("Stage 2 unit: prepare splits pending/cached (returning full original expla
     const prepForce = svc.prepare(["OrderController#create"], { force: true });
     assert.equal(prepForce.cached.length, 0);
     assert.equal(prepForce.pending.length, 1);
-    assert.equal(prepForce.pending[0].methodId, fx.idCreate);
+    assert.equal(prepForce.pending[0].blockId, fx.idCreate);
   } finally {
     fx.store.close();
     rmSync(fx.dir, { recursive: true, force: true });
@@ -289,7 +292,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
 
     // 合法的第 1 条已落库，非法的第 2 条被拦截并列出所有精确错误路径
     assert.equal(res.saved.length, 1);
-    assert.equal(res.saved[0].methodId, fx.idValidate);
+    assert.equal(res.saved[0].blockId, fx.idValidate);
     assert.equal(res.failed.length, 1);
     assert.equal(res.failed[0].index, 1);
 
@@ -305,8 +308,8 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
     assert.match(joined, /steps\[0\]\.calls\[2\]\.edgeIndex.*out of range \[0, 1\]/i);
 
     // 确认 validate 确实已存入 SQLite，而 create 未写入脏数据
-    assert.ok(fx.store.getExplanation(fx.digestValidate));
-    assert.equal(fx.store.getExplanation(fx.digestCreate), null);
+    assert.ok(fx.store.getExplanation(fx.store.getBlockById(fx.idValidate)));
+    assert.equal(fx.store.getExplanation(fx.store.getBlockById(fx.idCreate)), null);
   } finally {
     fx.store.close();
     rmSync(fx.dir, { recursive: true, force: true });

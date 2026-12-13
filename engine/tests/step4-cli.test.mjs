@@ -22,7 +22,7 @@ test("Step 4 CLI error handling: rejects missing args and uninitialized DB clean
     assert.equal(codeNoDb, 1);
     assert.match(errLogs[0], /Run the "rebuild" command first/);
     // 确保查询失败不会在磁盘上误创建空数据库
-    assert.equal(existsSync(join(tempDir, ".code-map", "graph.sqlite")), false);
+    assert.equal(existsSync(join(tempDir, ".code-map", "blocks.sqlite")), false);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
@@ -57,7 +57,7 @@ test(
         "--db",
         dbPath,
       ]);
-      assert.equal(rebuildRes.stats.methods, 302);
+      assert.equal(rebuildRes.stats.blocks, 302);
       assert.equal(rebuildRes.stats.implEdges, 20);
       assert.equal(rebuildRes.skippedMissingFiles.length, 4);
 
@@ -86,7 +86,7 @@ test(
         "--depth",
         "4",
       ]);
-      assert.equal(subRes.methods.length, 11);
+      assert.equal(subRes.blocks.length, 11);
       assert.equal(subRes.implEdges.length, 4);
       assert.equal(subRes.callEdges.length, 7);
 

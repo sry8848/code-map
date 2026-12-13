@@ -31,6 +31,9 @@ export interface StepCallBinding {
 }
 
 export interface MethodExplanationStep {
+  /** 可选的文件绝对行号，从 1 开始，首尾行均包含。 */
+  startLine?: number;
+  endLine?: number;
   text: string;
   tone: StepTone;
   calls?: StepCallBinding[];
@@ -49,13 +52,13 @@ export interface PrepareOptions {
 }
 
 export interface PrepareResult {
-  cached: Array<{ methodId: string; name: string; digest: string; explanation: MethodExplanation }>;
+  cached: Array<{ blockId: string; name: string; digest: string; explanation: MethodExplanation }>;
   pending: Array<{
-    methodId: string;
+    blockId: string;
     name: string;
     filePath: string;
-    signature: string;
-    hasBody: boolean;
+    signature?: string;
+    hasBody?: boolean;
     digest: string;
     startLine: number;
     endLine: number;
@@ -73,12 +76,12 @@ export interface SaveExplanationItem {
 export interface SaveResult {
   saved: Array<{
     index: number;
-    methodId: string;
+    blockId: string;
     digest: string;
     /** 静态底图存在但本次 steps 未绑定的调用序号，仅供提醒不阻断落库 */
     unreferencedEdgeIndexes: number[];
   }>;
-  failed: Array<{ index: number; method: string; methodId?: string; errors: string[] }>;
+  failed: Array<{ index: number; method: string; blockId?: string; errors: string[] }>;
 }
 
 /**
@@ -98,14 +101,14 @@ export class ExplainService {
    * 批量差量领题：拦截磁盘过期方法，已缓存的直接返回原版 explanation，未缓存的打包返回带行号源码与调用点。
    */
   prepare(selectors: readonly string[], options: PrepareOptions = {}): PrepareResult {
-    // 1. 解析选择器并按 methodId 去重保序。
+    // 1. 解析选择器并按 blockId 去重保序。
     const uniqueMethodIds: string[] = [];
     const seen = new Set<string>();
     for (const sel of selectors) {
-      const { methodId } = this.queryService.resolveMethod(sel);
-      if (!seen.has(methodId)) {
-        seen.add(methodId);
-        uniqueMethodIds.push(methodId);
+      const { blockId } = this.queryService.resolveMethod(sel);
+      if (!seen.has(blockId)) {
+        seen.add(blockId);
+        uniqueMethodIds.push(blockId);
       }
     }
 
@@ -114,7 +117,7 @@ export class ExplainService {
     const staleSlices = slices.filter((s) => s.stale);
     if (staleSlices.length > 0) {
       const details = staleSlices
-        .map((s) => `  - ${s.method.methodId} (${s.method.filePath}:${s.startLine})`)
+        .map((s) => `  - ${s.method.blockId} (${s.method.filePath}:${s.startLine})`)
         .join("\n");
       throw new Error(
         `Stale methods detected (source changed on disk; run "rebuild" first):\n${details}`,
@@ -128,18 +131,18 @@ export class ExplainService {
       const { method } = slice;
       if (!options.force && slice.cached) {
         // 数据库中的解释在 save 入口已做过完整校验，此处直接解析不重复校验。
-        const explanation = JSON.parse(this.store.getExplanation(method.digest!)!) as MethodExplanation;
-        cached.push({ methodId: method.methodId, name: method.name, digest: method.digest!, explanation });
+        const explanation = this.store.getExplanation(method)!;
+        cached.push({ blockId: method.blockId, name: method.name, digest: method.digest, explanation });
         continue;
       }
 
       pending.push({
-        methodId: method.methodId,
+        blockId: method.blockId,
         name: method.name,
         filePath: method.filePath,
         signature: method.signature,
         hasBody: method.hasBody,
-        digest: method.digest!,
+        digest: method.digest,
         startLine: slice.startLine,
         endLine: slice.endLine,
         numberedSource: slice.numberedSource!,
@@ -179,16 +182,22 @@ export class ExplainService {
       const validation = validateMethodExplanation(item.explanation, slice.calls.length);
       errors.push(...validation.errors);
       if (errors.length > 0) {
-        failed.push({ index, method: item.method, methodId: method.methodId, errors });
+        failed.push({ index, method: item.method, blockId: method.blockId, errors });
         return;
       }
 
-      this.store.saveExplanation(method.digest!, JSON.stringify(item.explanation));
+      try {
+        this.store.saveExplanation(method, item.explanation as MethodExplanation);
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        failed.push({ index, method: item.method, blockId: method.blockId, errors: [err.message] });
+        return;
+      }
       const referenced = new Set(validation.referencedEdgeIndexes);
       saved.push({
         index,
-        methodId: method.methodId,
-        digest: method.digest!,
+        blockId: method.blockId,
+        digest: method.digest,
         unreferencedEdgeIndexes: slice.calls.map((c) => c.edgeIndex).filter((idx) => !referenced.has(idx)),
       });
     });

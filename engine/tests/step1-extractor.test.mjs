@@ -125,17 +125,17 @@ test("Step 1 unit: extracts methods/edges, drops Lombok & third-party impls, kee
     };
 
     const g1 = extractMethodGraph(buildScip(0, "\n"), dir);
-    assert.equal(g1.methods.length, 3);
+    assert.equal(g1.blocks.length, 3);
     assert.equal(g1.callEdges.length, 1);
     // 第三方 extSave 在源头直接被丢弃，只剩项目自有接口实现边 1 条
     assert.deepEqual(g1.implEdges, [{ baseMethodId: svcPlace, implMethodId: implPlace }]);
 
-    const mPlace = g1.methods.find((m) => m.methodId === implPlace);
-    const mFormat = g1.methods.find((m) => m.methodId === implFormat);
+    const mPlace = g1.blocks.find((m) => m.blockId === implPlace);
+    const mFormat = g1.blocks.find((m) => m.blockId === implFormat);
 
     const g2 = extractMethodGraph(buildScip(15, "\r\n"), dir);
     assert.equal(
-      g2.methods.find((m) => m.methodId === implPlace)?.digest,
+      g2.blocks.find((m) => m.blockId === implPlace)?.digest,
       mPlace.digest,
     );
 
@@ -144,7 +144,7 @@ test("Step 1 unit: extracts methods/edges, drops Lombok & third-party impls, kee
     });
     const g3 = extractMethodGraph(buildScip(0, "\n"), dir);
     assert.notEqual(
-      g3.methods.find((m) => m.methodId === implFormat)?.digest,
+      g3.blocks.find((m) => m.blockId === implFormat)?.digest,
       mFormat.digest,
     );
   } finally {
@@ -160,7 +160,7 @@ test(
   { skip: !existsSync(bizeduIndex) || !existsSync(bizeduSource) },
   () => {
     const graph = extractMethodGraph(readFileSync(bizeduIndex), bizeduSource);
-    assert.equal(graph.methods.length, 302);
+    assert.equal(graph.blocks.length, 302);
     assert.equal(graph.callEdges.length, 207);
     // 第三方实现边与 scip-java 反向镜像边均在源头剔除，只剩 20 条单向“项目接口 -> 实现方法”边
     assert.equal(graph.implEdges.length, 20);

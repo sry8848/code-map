@@ -92,20 +92,20 @@ test("Stage 1 unit: bodyless interface methods (e.g. Mapper/Feign) compute stabl
     };
 
     const g1 = extractMethodGraph(buildScip(0, "\n"), dir);
-    assert.equal(g1.methods.length, 1);
-    const m1 = g1.methods[0];
+    assert.equal(g1.blocks.length, 1);
+    const m1 = g1.blocks[0];
     assert.equal(m1.hasBody, false);
     assert.match(m1.digest ?? "", /^[0-9a-f]{64}$/);
 
     // 行号平移与 CRLF 切换时，纯声明方法的 digest 保持不变
     const g2 = extractMethodGraph(buildScip(10, "\r\n"), dir);
-    assert.equal(g2.methods[0].digest, m1.digest);
+    assert.equal(g2.blocks[0].digest, m1.digest);
 
     // 写入 SQLite 并按 digest 缓存解释后，cached 为 true、stale 为 false
     const store = new MethodGraphStore(":memory:");
     try {
       store.rebuildStaticGraph(g2);
-      store.saveExplanation(m1.digest, JSON.stringify({ meaning: "按订单号查询订单" }));
+      store.saveExplanation(m1, { meaning: "按订单号查询订单", steps: [] });
       const svc = new MethodGraphQueryService(store, dir);
 
       const [fresh] = svc.getMethodSources([symSelectByNo]);
@@ -137,11 +137,11 @@ test(
   { skip: !existsSync(bizeduIndex) || !existsSync(bizeduSource) },
   () => {
     const graph = extractMethodGraph(readFileSync(bizeduIndex), bizeduSource);
-    assert.equal(graph.methods.length, 302);
-    const bodyless = graph.methods.filter((m) => !m.hasBody);
+    assert.equal(graph.blocks.length, 302);
+    const bodyless = graph.blocks.filter((m) => !m.hasBody);
     assert.equal(bodyless.length, 20);
     assert.equal(
-      graph.methods.every((m) => typeof m.digest === "string" && m.digest.length === 64),
+      graph.blocks.every((m) => typeof m.digest === "string" && m.digest.length === 64),
       true,
     );
 
@@ -149,7 +149,7 @@ test(
     try {
       store.rebuildStaticGraph(graph);
       const svc = new MethodGraphQueryService(store, bizeduSource);
-      const [ifaceSlice] = svc.getMethodSources([bodyless[0].methodId]);
+      const [ifaceSlice] = svc.getMethodSources([bodyless[0].blockId]);
       assert.equal(ifaceSlice.stale, false);
       assert.ok(ifaceSlice.numberedSource && ifaceSlice.numberedSource.length > 0);
     } finally {

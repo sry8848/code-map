@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { computeMethodDigest } from "../dist/analyzers/java/scip-extractor.js";
+import { computeBlockDigest } from "../dist/graph/block-source.js";
 import { buildMapData, MethodGraphStore, runCli, writeMapOutput } from "../dist/app/index.js";
 
 function temporaryDirectory(t) {
@@ -24,19 +24,21 @@ function explanation(meaning, calls = []) {
 
 function makeMethod(filePath, signature, hasBody = true) {
   const name = signature.slice(0, signature.indexOf("(")).split(" ").at(-1);
+  const blockId = `scip-java maven demo 1.0 ${filePath.slice("src/main/java/".length, -".java".length)}#${name}().`;
   return {
-    methodId: `scip-java maven demo 1.0 ${filePath.slice("src/main/java/".length, -".java".length)}#${name}().`,
+    kind: "method",
+    blockId,
     name,
     filePath,
-    range: { startLine: 0, startCol: 0, endLine: 0, endCol: signature.length },
+    ranges: [{ startLine: 0, startCol: 0, endLine: 0, endCol: signature.length }],
     signature,
     hasBody,
-    digest: computeMethodDigest(signature, []),
+    digest: computeBlockDigest(blockId, [signature], []),
   };
 }
 
 function rebuildStore(store, methods, callEdges = [], implEdges = []) {
-  store.rebuildStaticGraph({ methods, callEdges, implEdges, skippedMissingFiles: [] });
+  store.rebuildStaticGraph({ blocks: methods, callEdges, implEdges, skippedMissingFiles: [] });
 }
 
 test("Stage 3 map builder: nested directories, multiple entries, and static calls plus bridges", async (t) => {
@@ -56,28 +58,28 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
     const log = makeMethod(`${base}/LogUtil.java`, "void info() {}");
     const included = [entry, banner, wechat, alipay, mapper, listener];
     const callEdges = [bannerBase, mapper, payBase, log].map((target, edgeIndex) => ({
-      callerMethodId: entry.methodId, edgeIndex, calleeMethodId: target.methodId,
-      line: 0, relLine: 0, startCol: edgeIndex, endCol: edgeIndex + 1,
+      callerBlockId: entry.blockId, edgeIndex, calleeBlockId: target.blockId,
+      line: 0, rangeIndex: 0, relLine: 0, startCol: edgeIndex, endCol: edgeIndex + 1,
     }));
     const implEdges = [
-      { baseMethodId: bannerBase.methodId, implMethodId: banner.methodId },
-      { baseMethodId: payBase.methodId, implMethodId: wechat.methodId },
-      { baseMethodId: payBase.methodId, implMethodId: alipay.methodId },
+      { baseMethodId: bannerBase.blockId, implMethodId: banner.blockId },
+      { baseMethodId: payBase.blockId, implMethodId: wechat.blockId },
+      { baseMethodId: payBase.blockId, implMethodId: alipay.blockId },
     ];
     rebuildStore(store, [...included, bannerBase, payBase, log], callEdges, implEdges);
 
     const override = { sourceMethod: "PortalController#entryA", edgeIndex: 2, targetMethods: ["WechatPayImpl#pay"] };
     const bridge = {
-      sourceMethod: "PortalController#entryA", sourceStepIndex: 2, targetMethod: listener.methodId,
+      sourceMethod: "PortalController#entryA", sourceStepIndex: 2, targetMethod: listener.blockId,
       tag: " MQ触发 ", label: "消费优惠券消息",
     };
     const spec = {
       title: "门户优惠券",
       subtitle: "两个业务入口",
       methods: [
-        ...included.map(({ methodId }) => ({ method: methodId })),
+        ...included.map(({ blockId }) => ({ method: blockId })),
         { method: "PortalController#entryA", entry: true },
-        { method: listener.methodId, entry: true },
+        { method: listener.blockId, entry: true },
       ],
       directoryDescriptions: { [`${base}/cms`]: "内容管理", service: "业务服务", [base]: "示例代码" },
       fileDescriptions: { [mapper.filePath]: "订单查询接口" },
@@ -87,7 +89,7 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
 
     assert.throws(() => buildMapData(store, project, spec), (err) => {
       assert.match(err.message, /prepare.*save/);
-      for (const method of included) assert.ok(err.message.includes(method.methodId));
+      for (const method of included) assert.ok(err.message.includes(method.blockId));
       return true;
     });
     const entryExplanation = explanation("组织门户首页", callEdges.map(({ edgeIndex }) => ({
@@ -95,20 +97,20 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
     })));
     entryExplanation.steps.push({ text: "发布优惠券消息", tone: "normal" });
     for (const method of included) {
-      store.saveExplanation(method.digest, JSON.stringify(
+      store.saveExplanation(method,
         method === entry ? entryExplanation : explanation(`处理 ${method.name}`),
-      ));
+      );
     }
 
     // 2. 检查公开数据结构及各类连线的优先级。
     const data = buildMapData(store, project, spec);
     assert.deepEqual(data.meta, { title: spec.title, subtitle: spec.subtitle });
-    assert.deepEqual(data.methods.map(({ id }) => id), included.map(({ methodId }) => methodId));
+    assert.deepEqual(data.methods.map(({ id }) => id), included.map(({ blockId }) => blockId));
     assert.deepEqual(data.methods.filter((method) => method.defaultExpanded).map(({ id }) => id), [
-      entry.methodId, listener.methodId,
+      entry.blockId, listener.blockId,
     ]);
     assert.deepEqual(data.methods[0], {
-      id: entry.methodId,
+      id: entry.blockId,
       fileId: `file:${entry.filePath}`,
       name: entry.name,
       signature: entry.signature,
@@ -118,8 +120,8 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
       source: { path: entry.filePath, startLine: 1, endLine: 1 },
       defaultExpanded: true,
       steps: [
-        { id: `${entry.methodId}::step-1`, text: "组织门户首页", tone: "normal" },
-        { id: `${entry.methodId}::step-2`, text: "发布优惠券消息", tone: "normal" },
+        { id: `${entry.blockId}::step-1`, text: "组织门户首页", tone: "normal" },
+        { id: `${entry.blockId}::step-2`, text: "发布优惠券消息", tone: "normal" },
       ],
     });
     assert.deepEqual(data.directories.map(({ path, parentId }) => [path, parentId]), [
@@ -140,16 +142,16 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
       path: mapper.filePath, name: "OrderMapper.java", description: "订单查询接口",
     });
     assert.deepEqual(data.calls.map(({ targetMethodId }) => targetMethodId), [
-      banner.methodId, mapper.methodId, wechat.methodId, listener.methodId,
+      banner.blockId, mapper.blockId, wechat.blockId, listener.blockId,
     ]);
     assert.deepEqual(data.calls[0], {
-      id: `call:${entry.methodId}#e0->${banner.methodId}`, sourceMethodId: entry.methodId,
-      sourceStepId: data.methods[0].steps[0].id, targetMethodId: banner.methodId,
+      id: `call:${entry.blockId}#e0->${banner.blockId}`, sourceMethodId: entry.blockId,
+      sourceStepId: data.methods[0].steps[0].id, targetMethodId: banner.blockId,
       kind: "conditional", tag: "同步", label: "调用 0",
     });
     assert.deepEqual(data.calls[3], {
-      id: `bridge:0:${entry.methodId}->${listener.methodId}`, sourceMethodId: entry.methodId,
-      sourceStepId: data.methods[0].steps[1].id, targetMethodId: listener.methodId,
+      id: `bridge:0:${entry.blockId}->${listener.blockId}`, sourceMethodId: entry.blockId,
+      sourceStepId: data.methods[0].steps[1].id, targetMethodId: listener.blockId,
       kind: "bridge", tag: "MQ触发", label: bridge.label,
     });
     assert.ok(data.calls.every((call) => !("targetSide" in call) && !("lane" in call)));
@@ -160,13 +162,13 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
 
     const withoutOverride = buildMapData(store, project, { ...spec, callOverrides: [] });
     assert.deepEqual(new Set(withoutOverride.calls.slice(2, 4).map(({ targetMethodId }) => targetMethodId)),
-      new Set([wechat.methodId, alipay.methodId]));
+      new Set([wechat.blockId, alipay.blockId]));
     const truncated = buildMapData(store, project, {
       ...spec, callOverrides: [{ ...override, targetMethods: [] }],
       bridges: [{ ...bridge, tag: " " }],
     });
     assert.deepEqual(truncated.calls.map(({ targetMethodId }) => targetMethodId), [
-      banner.methodId, mapper.methodId, listener.methodId,
+      banner.blockId, mapper.blockId, listener.blockId,
     ]);
     assert.equal(truncated.calls.at(-1).tag, "解耦触发");
 
@@ -174,7 +176,7 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
     assert.throws(() => buildMapData(store, project, { ...spec, title: " " }), /title/);
     assert.throws(() => buildMapData(store, project, { ...spec, methods: [] }), /methods/);
     assert.throws(() => buildMapData(store, project, {
-      ...spec, methods: [{ method: entry.methodId }],
+      ...spec, methods: [{ method: entry.blockId }],
     }), /entry/);
     assert.throws(() => buildMapData(store, project, {
       ...spec, bridges: [{ ...bridge, sourceStepIndex: 3 }],
@@ -236,35 +238,35 @@ test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", asy
 
   const args = ["--project", project, "--db", dbPath];
   const prepare = ["prepare", ...args];
-  const first = invokeCli([...prepare, "--method", "OrderController#submit", "--method", service.methodId]);
+  const first = invokeCli([...prepare, "--method", "OrderController#submit", "--method", service.blockId]);
   assert.deepEqual(first.cached, []);
-  assert.deepEqual(first.pending.map(({ methodId }) => methodId), [entry.methodId, service.methodId]);
-  const fromStdin = invokeCli([...prepare, "--input", "-"], { stdin: JSON.stringify([entry.methodId]) });
+  assert.deepEqual(first.pending.map(({ blockId }) => blockId), [entry.blockId, service.blockId]);
+  const fromStdin = invokeCli([...prepare, "--input", "-"], { stdin: JSON.stringify([entry.blockId]) });
   assert.deepEqual(fromStdin, { cached: [], pending: [first.pending[0]] });
 
   const save = ["save", ...args, "--input", "-"];
-  const submit = { method: entry.methodId, digest: first.pending[0].digest, explanation: explanation("提交订单") };
-  const place = { method: service.methodId, digest: first.pending[1].digest, explanation: explanation("创建订单") };
+  const submit = { method: entry.blockId, digest: first.pending[0].digest, explanation: explanation("提交订单") };
+  const place = { method: service.blockId, digest: first.pending[1].digest, explanation: explanation("创建订单") };
   const partial = invokeCli(save, {
     stdin: JSON.stringify([submit, { ...place, explanation: {} }]), expectedCode: 1,
   });
-  assert.equal(partial.saved[0].methodId, entry.methodId);
+  assert.equal(partial.saved[0].blockId, entry.blockId);
   assert.equal(partial.failed.length, 1);
-  assert.equal(partial.failed[0].methodId, service.methodId);
+  assert.equal(partial.failed[0].blockId, service.blockId);
   assert.match(partial.failed[0].errors.join("\n"), /meaning/);
   const retry = invokeCli(save, { stdin: JSON.stringify([place]) });
   assert.deepEqual(retry.failed, []);
-  assert.equal(retry.saved[0].methodId, service.methodId);
-  const cached = invokeCli([...prepare, "--method", entry.methodId]);
+  assert.equal(retry.saved[0].blockId, service.blockId);
+  const cached = invokeCli([...prepare, "--method", entry.blockId]);
   assert.deepEqual(cached.pending, []);
   assert.deepEqual(cached.cached[0].explanation, submit.explanation);
-  assert.deepEqual(invokeCli([...prepare, "--method", entry.methodId, "--force"]), {
+  assert.deepEqual(invokeCli([...prepare, "--method", entry.blockId, "--force"]), {
     cached: [], pending: [first.pending[0]],
   });
 
   const spec = {
     title: "提交订单",
-    methods: [{ method: entry.methodId, entry: true }, { method: service.methodId }],
+    methods: [{ method: entry.blockId, entry: true }, { method: service.blockId }],
   };
   const specPath = join(project, "map-spec.json");
   writeFileSync(specPath, JSON.stringify(spec));
@@ -300,18 +302,18 @@ test("Stage 3 BizEdu: rebuild through map export, including interface dispatch a
   assert.ok(rebuilt.stats.implEdges > 0);
   const [entry] = invokeCli(["find", ...args, "--query", "/mobile/home"]);
   assert.equal(entry.name, "mobileHome");
-  const graph = invokeCli(["subgraph", ...args, "--method", entry.methodId, "--depth", "4"]);
-  const selected = graph.methods.filter(({ methodId }) => methodId === entry.methodId || methodId.includes("ServiceImpl#"));
+  const graph = invokeCli(["subgraph", ...args, "--method", entry.blockId, "--depth", "4"]);
+  const selected = graph.blocks.filter(({ blockId }) => blockId === entry.blockId || blockId.includes("ServiceImpl#"));
   assert.equal(selected.length, 7);
   assert.equal(graph.implEdges.length, 4);
   const { pending, cached } = invokeCli(["prepare", ...args, "--input", "-"], {
-    stdin: JSON.stringify(selected.map(({ methodId }) => methodId)),
+    stdin: JSON.stringify(selected.map(({ blockId }) => blockId)),
   });
   assert.deepEqual(cached, []);
   assert.equal(pending.length, 7);
   const saved = invokeCli(["save", ...args, "--input", "-"], {
-    stdin: JSON.stringify(pending.map(({ methodId, name, digest, calls }) => ({
-      method: methodId,
+    stdin: JSON.stringify(pending.map(({ blockId, name, digest, calls }) => ({
+      method: blockId,
       digest,
       explanation: explanation(`执行 ${name}`, calls.map(({ edgeIndex, calleeSignature }) => ({
         edgeIndex, kind: "certain", label: calleeSignature,
@@ -324,13 +326,13 @@ test("Stage 3 BizEdu: rebuild through map export, including interface dispatch a
   const output = invokeCli(["build-map", ...args, "--spec", "-", "--output", join(temp, "output")], {
     stdin: JSON.stringify({
       title: "BizEdu 移动端门户",
-      methods: selected.map(({ methodId }) => ({ method: methodId, entry: methodId === entry.methodId })),
+      methods: selected.map(({ blockId }) => ({ method: blockId, entry: blockId === entry.blockId })),
     }),
   });
   assert.equal(existsSync(join(output.outputDir, "index.html")), true);
   const { mapData } = await import(pathToFileURL(output.mapDataPath).href);
   assert.equal(mapData.methods.length, 7);
-  const entryCalls = mapData.calls.filter(({ sourceMethodId }) => sourceMethodId === entry.methodId);
+  const entryCalls = mapData.calls.filter(({ sourceMethodId }) => sourceMethodId === entry.blockId);
   assert.equal(entryCalls.length, 4);
   assert.deepEqual(
     new Set(entryCalls.map(({ targetMethodId }) => targetMethodId)),

@@ -72,13 +72,13 @@ export {
 };
 
 const USAGE = `Usage:
-  node dist/app/index.js rebuild  --project <dir> [--lang <java>] [--scip <index.scip>] [--db <graph.sqlite>] [--include-tests]
-  node dist/app/index.js find     --project <dir> --query <keyword> [--limit <n>] [--db <graph.sqlite>]
-  node dist/app/index.js subgraph --project <dir> --method <selector> [--depth <n>] [--db <graph.sqlite>]
-  node dist/app/index.js source   --project <dir> --method <selector> [--method <selector2> ...] [--db <graph.sqlite>]
-  node dist/app/index.js prepare   --project <dir> (--method <sel> ... | --input <methods.json | ->) [--force] [--db <graph.sqlite>]
-  node dist/app/index.js save      --project <dir> --input <explanations.json | -> [--db <graph.sqlite>]
-  node dist/app/index.js build-map --project <dir> --spec <map-spec.json | -> [--output <dir>] [--template <dir>] [--db <graph.sqlite>]`;
+  node dist/app/index.js rebuild  --project <dir> [--lang <java>] [--scip <index.scip>] [--db <blocks.sqlite>] [--include-tests]
+  node dist/app/index.js find     --project <dir> --query <keyword> [--limit <n>] [--db <blocks.sqlite>]
+  node dist/app/index.js subgraph --project <dir> --method <selector> [--depth <n>] [--db <blocks.sqlite>]
+  node dist/app/index.js source   --project <dir> --method <selector> [--method <selector2> ...] [--db <blocks.sqlite>]
+  node dist/app/index.js prepare   --project <dir> (--method <sel> ... | --input <methods.json | ->) [--force] [--db <blocks.sqlite>]
+  node dist/app/index.js save      --project <dir> --input <explanations.json | -> [--db <blocks.sqlite>]
+  node dist/app/index.js build-map --project <dir> --spec <map-spec.json | -> [--output <dir>] [--template <dir>] [--db <blocks.sqlite>]`;
 
 export interface CliIo {
   stdin?: string;
