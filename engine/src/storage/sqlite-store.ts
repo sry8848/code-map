@@ -1,7 +1,9 @@
 import type { MethodExplanation } from "../explain/explain-service.js";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { and, count, desc, eq, getTableColumns, isNotNull, like, or, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { blocks, callEdges, implEdges, type CachedExplanation } from "./schema.js";
 import type {
   CallEdge,
   ExtractedBlockGraph,
@@ -15,43 +17,6 @@ export interface GraphStoreStats {
   implEdges: number;
   explanations: number;
 }
-
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS blocks (
-  block_id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,
-  name TEXT NOT NULL,
-  file_path TEXT NOT NULL,
-  ranges_json TEXT NOT NULL,
-  signature TEXT,
-  has_body INTEGER,
-  digest TEXT NOT NULL,
-  explanation_json TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_blocks_name ON blocks(name);
-CREATE INDEX IF NOT EXISTS idx_blocks_file ON blocks(file_path);
-
-CREATE TABLE IF NOT EXISTS call_edges (
-  caller_block_id TEXT NOT NULL,
-  edge_index INTEGER NOT NULL,
-  callee_block_id TEXT NOT NULL,
-  range_index INTEGER NOT NULL,
-  rel_line INTEGER NOT NULL,
-  line INTEGER NOT NULL,
-  start_col INTEGER NOT NULL,
-  end_col INTEGER NOT NULL,
-  PRIMARY KEY (caller_block_id, edge_index)
-);
-CREATE INDEX IF NOT EXISTS idx_call_edges_callee ON call_edges(callee_block_id);
-
-CREATE TABLE IF NOT EXISTS impl_edges (
-  base_method_id TEXT NOT NULL,
-  impl_method_id TEXT NOT NULL,
-  PRIMARY KEY (base_method_id, impl_method_id)
-);
-CREATE INDEX IF NOT EXISTS idx_impl_edges_impl ON impl_edges(impl_method_id);
-
-`;
 
 /** 返回项目默认的本地内部块 SQLite 文件路径：<projectRoot>/.code-map/blocks.sqlite */
 export function resolveDefaultDbPath(projectRoot: string): string {
@@ -70,133 +35,69 @@ function ensureDbDirectory(dbPath: string): void {
   }
 }
 
-/** 将 SQLite 行还原为带缓存状态的块概要。 */
-function mapBlockRow(row: Record<string, unknown>): StoredBlock {
-  return {
-    blockId: String(row.block_id),
-    kind: row.kind as BlockNode["kind"],
-    name: String(row.name),
-    filePath: String(row.file_path),
-    ranges: JSON.parse(String(row.ranges_json)),
-    signature: row.signature === null ? undefined : String(row.signature),
-    hasBody: row.has_body === null ? undefined : row.has_body === 1,
-    digest: String(row.digest),
-    cached: row.cached === 1,
-  };
-}
-
 export interface StoredBlock extends BlockNode {
   cached: boolean;
 }
 
-const BLOCK_SUMMARY = `SELECT block_id, kind, name, file_path, ranges_json, signature, has_body,
-  digest, explanation_json IS NOT NULL AS cached FROM blocks`;
+// 概要查询只判断解释是否存在，不加载整段 JSON。
+const { explanation, ...blockColumns } = getTableColumns(blocks);
+const summary = { ...blockColumns, cached: sql`${explanation} is not null`.mapWith(Boolean) };
+const firstLine = sql`json_extract(${blocks.ranges}, '$[0].startLine')`;
 
-function mapCallEdgeRow(row: Record<string, unknown>): CallEdge {
-  return {
-    callerBlockId: String(row.caller_block_id),
-    edgeIndex: Number(row.edge_index),
-    calleeBlockId: String(row.callee_block_id),
-    rangeIndex: Number(row.range_index),
-    relLine: Number(row.rel_line),
-    line: Number(row.line),
-    startCol: Number(row.start_col),
-    endCol: Number(row.end_col),
-  };
-}
-
-function mapImplEdgeRow(row: Record<string, unknown>): ImplEdge {
-  return {
-    baseMethodId: String(row.base_method_id),
-    implMethodId: String(row.impl_method_id),
-  };
+/** 将 SQLite 的可空列转换为内部块的可选字段。 */
+function toBlock(row: Omit<typeof blocks.$inferSelect, "explanation"> & { cached: boolean }): StoredBlock {
+  return { ...row, signature: row.signature ?? undefined, hasBody: row.hasBody ?? undefined };
 }
 
 export class MethodGraphStore {
-  readonly dbPath: string;
-  private readonly db: DatabaseSync;
+  private readonly db;
 
-  constructor(dbPath: string) {
+  /** 打开指定数据库，仅在首次创建时执行由 Drizzle Kit 生成的表结构。 */
+  constructor(readonly dbPath: string) {
+    // 1. 检查已有表，旧方法库与新库的边表同名，不能混用。
     ensureDbDirectory(dbPath);
-    this.dbPath = dbPath;
-    this.db = new DatabaseSync(dbPath);
-    // 旧库与新库的边表同名，显式传入旧路径时也不能重建它。
-    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='methods'").get()) {
-      this.db.close();
+    this.db = drizzle(dbPath);
+    const client = this.db.$client;
+    const tables = client.pragma("table_list") as { name: string }[];
+    if (tables.some(({ name }) => name === "methods")) {
+      client.close();
       throw new Error("Legacy method database. Rebuild using a new blocks.sqlite file.");
     }
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec(SCHEMA_SQL);
-  }
 
-  close(): void {
-    this.db.close();
-  }
-
-  /** 用最新索引替换内部块和边，在同一事务内保留内容未变的解释。 */
-  rebuildStaticGraph(graph: ExtractedBlockGraph): void {
-    // 1. 为本轮重建准备批量写入语句。
-    const insertBlock = this.db.prepare(`
-      INSERT INTO blocks (block_id, kind, name, file_path, ranges_json, signature, has_body, digest, explanation_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const insertCall = this.db.prepare(`
-      INSERT INTO call_edges (
-        caller_block_id, edge_index, callee_block_id,
-        range_index, rel_line, line, start_col, end_col
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    const insertImpl = this.db.prepare(`
-      INSERT INTO impl_edges (base_method_id, impl_method_id) VALUES (?, ?)
-    `);
-
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      // 2. 只取出已有解释的行。指纹包含块 ID，重建后不再保留已删除块的缓存。
-      const cached = new Map<string, string>();
-      const explained = this.db.prepare("SELECT digest, explanation_json FROM blocks WHERE explanation_json IS NOT NULL");
-      for (const row of explained.iterate()) {
-        cached.set(String(row.digest), String(row.explanation_json));
-      }
-      this.db.exec("DELETE FROM call_edges; DELETE FROM impl_edges; DELETE FROM blocks;");
-
-      // 3. 写入新位置和当前指纹对应的解释。
-      for (const block of graph.blocks) {
-        insertBlock.run(
-          block.blockId, block.kind, block.name, block.filePath, JSON.stringify(block.ranges),
-          block.signature ?? null, block.hasBody === undefined ? null : Number(block.hasBody),
-          block.digest, cached.get(block.digest) ?? null,
-        );
-      }
-
-      // 4. 重新写入调用和实现关系。
-      for (const c of graph.callEdges) {
-        insertCall.run(
-          c.callerBlockId,
-          c.edgeIndex,
-          c.calleeBlockId,
-          c.rangeIndex,
-          c.relLine,
-          c.line,
-          c.startCol,
-          c.endCol,
-        );
-      }
-
-      for (const i of graph.implEdges) {
-        insertImpl.run(i.baseMethodId, i.implMethodId);
-      }
-
-      this.db.exec("COMMIT");
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // 忽略回滚本身的次生异常
-      }
-      throw err;
+    // 2. 已有 blocks.sqlite 继续使用原表和缓存。
+    client.pragma("journal_mode = WAL");
+    client.pragma("busy_timeout = 5000");
+    if (!tables.some(({ name }) => name === "blocks")) {
+      const schema = readFileSync(new URL("../../schema.sql", import.meta.url), "utf8");
+      this.db.transaction(() => client.exec(schema));
     }
+  }
+
+  /** 关闭当前 SQLite 连接。 */
+  close(): void {
+    this.db.$client.close();
+  }
+
+  /** 在一个事务中替换静态图，保留指纹未变的块解释。 */
+  rebuildStaticGraph(graph: ExtractedBlockGraph): void {
+    this.db.transaction((tx) => {
+      // 1. 只读取有解释的块。指纹中已经包含块 ID。
+      const cached = new Map<string, CachedExplanation | null>();
+      const rows = tx.select({ digest: blocks.digest, explanation }).from(blocks).where(isNotNull(explanation)).all();
+      for (const row of rows) cached.set(row.digest, row.explanation);
+
+      // 2. 清空旧图，写入新位置和仍可复用的解释。
+      tx.delete(callEdges).run();
+      tx.delete(implEdges).run();
+      tx.delete(blocks).run();
+      for (const block of graph.blocks) {
+        tx.insert(blocks).values({ ...block, explanation: cached.get(block.digest) }).run();
+      }
+
+      // 3. 写入当前源码的调用和实现关系。
+      for (const call of graph.callEdges) tx.insert(callEdges).values(call).run();
+      for (const impl of graph.implEdges) tx.insert(implEdges).values(impl).run();
+    }, { behavior: "immediate" });
   }
 
   /** 将解释中的文件行号转成相对于各自片段的偏移，再写入当前块。 */
@@ -218,115 +119,81 @@ export class MethodGraphStore {
       const firstLine = block.ranges[rangeIndex].startLine + 1;
       return { ...step, rangeIndex, startOffset: startLine - firstLine, endOffset: endLine - firstLine };
     });
-
-    // 2. 仅更新这个块的当前版本。
-    const update = this.db.prepare("UPDATE blocks SET explanation_json = ? WHERE block_id = ? AND digest = ?")
-      .run(JSON.stringify({ ...explanation, steps }), block.blockId, block.digest);
+    // 2. 只允许更新对应块的当前版本。
+    const update = this.db.update(blocks).set({ explanation: { ...explanation, steps } })
+      .where(and(eq(blocks.blockId, block.blockId), eq(blocks.digest, block.digest))).run();
     if (!update.changes) throw new Error("Cannot save explanation for a missing or outdated block.");
   }
 
-  /** 根据块的最新片段位置还原步骤的文件行号，未解释时返回 null。 */
+  /** 读取当前块的解释，根据最新片段位置恢复文件行号。 */
   getExplanation(block: BlockNode): MethodExplanation | null {
-    // 1. 读取同一行中的解释。
-    const row = this.db.prepare("SELECT explanation_json FROM blocks WHERE block_id = ? AND digest = ?")
-      .get(block.blockId, block.digest);
-    if (!row?.explanation_json) return null;
-    const explanation = JSON.parse(String(row.explanation_json));
+    // 1. 只加载匹配当前指纹的解释。
+    const cached = this.db.select({ explanation }).from(blocks)
+      .where(and(eq(blocks.blockId, block.blockId), eq(blocks.digest, block.digest))).get()?.explanation;
+    if (!cached) return null;
 
-    // 2. 每一段可独立平移，不能统一使用整个文件的首行。
-    for (const step of explanation.steps) {
-      if (step.rangeIndex === undefined) continue;
-      const firstLine = block.ranges[step.rangeIndex].startLine + 1;
-      step.startLine = firstLine + step.startOffset;
-      step.endLine = firstLine + step.endOffset;
-      delete step.rangeIndex;
-      delete step.startOffset;
-      delete step.endOffset;
-    }
-    return explanation;
+    // 2. 每个片段独立平移，按各自的首行恢复绝对位置。
+    const steps = cached.steps.map((step) => {
+      if (step.rangeIndex === undefined) return step;
+      const { rangeIndex, startOffset, endOffset, ...content } = step;
+      const first = block.ranges[rangeIndex].startLine + 1;
+      return { ...content, startLine: first + startOffset, endLine: first + endOffset };
+    });
+    return { ...cached, steps };
   }
 
+  /** 返回当前图的块、边和缓存数量。 */
   getStats(): GraphStoreStats {
-    const count = (table: string): number => {
-      const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as {
-        cnt: number;
-      };
-      return Number(row.cnt);
-    };
     return {
-      blocks: count("blocks"),
-      callEdges: count("call_edges"),
-      implEdges: count("impl_edges"),
-      explanations: count("blocks WHERE explanation_json IS NOT NULL"),
+      blocks: this.db.select({ n: count() }).from(blocks).get()!.n,
+      callEdges: this.db.select({ n: count() }).from(callEdges).get()!.n,
+      implEdges: this.db.select({ n: count() }).from(implEdges).get()!.n,
+      explanations: this.db.select({ n: count(explanation) }).from(blocks).get()!.n,
     };
   }
 
+  /** 按完整 ID 查询块概要，未找到时返回 null。 */
   getBlockById(blockId: string): StoredBlock | null {
-    const row = this.db
-      .prepare(`${BLOCK_SUMMARY} WHERE block_id = ?`)
-      .get(blockId) as Record<string, unknown> | undefined;
-    return row ? mapBlockRow(row) : null;
+    const row = this.db.select(summary).from(blocks).where(eq(blocks.blockId, blockId)).get();
+    return row ? toBlock(row) : null;
   }
 
-  /** 按方法名精确匹配或按 block_id / signature / file_path 子串查找候选方法。 */
+  /** 按名称、符号、签名和路径检索，名称完全相同的块优先。 */
   findMethods(keyword: string, limit: number = 30): StoredBlock[] {
     const pattern = `%${keyword}%`;
-    const rows = this.db
-      .prepare(
-        `${BLOCK_SUMMARY}
-         WHERE name = ? OR block_id LIKE ? OR signature LIKE ? OR file_path LIKE ?
-         ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, file_path ASC, json_extract(ranges_json, '$[0].startLine') ASC
-         LIMIT ?`,
-      )
-      .all(keyword, pattern, pattern, pattern, keyword, limit) as Array<
-      Record<string, unknown>
-    >;
-    return rows.map(mapBlockRow);
+    const exactName = eq(blocks.name, keyword);
+    return this.db.select(summary).from(blocks)
+      .where(or(exactName, like(blocks.blockId, pattern), like(blocks.signature, pattern), like(blocks.filePath, pattern)))
+      .orderBy(desc(exactName), blocks.filePath, firstLine).limit(limit).all().map(toBlock);
   }
 
-  /** 用于简写选择器（如 CmsPortalController#mobileHome）匹配符号描述符后缀。 */
+  /** 按简写选择器查找候选方法，按源码位置排序。 */
   findMethodsByDescriptorPrefix(descriptorPrefix: string): StoredBlock[] {
-    const rows = this.db
-      .prepare(
-        `${BLOCK_SUMMARY} WHERE block_id LIKE ? ORDER BY file_path ASC, json_extract(ranges_json, '$[0].startLine') ASC`,
-      )
-      .all(`%${descriptorPrefix}(%`) as Array<Record<string, unknown>>;
-    return rows.map(mapBlockRow);
+    return this.db.select(summary).from(blocks).where(like(blocks.blockId, `%${descriptorPrefix}(%`))
+      .orderBy(blocks.filePath, firstLine).all().map(toBlock);
   }
 
+  /** 返回调用方按源码顺序排列的出边。 */
   getOutgoingCalls(callerBlockId: string): CallEdge[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM call_edges WHERE caller_block_id = ? ORDER BY edge_index ASC",
-      )
-      .all(callerBlockId) as Array<Record<string, unknown>>;
-    return rows.map(mapCallEdgeRow);
+    return this.db.select().from(callEdges).where(eq(callEdges.callerBlockId, callerBlockId))
+      .orderBy(callEdges.edgeIndex).all();
   }
 
+  /** 返回指向目标块的调用，按调用方和调用编号排序。 */
   getIncomingCalls(calleeBlockId: string): CallEdge[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM call_edges WHERE callee_block_id = ? ORDER BY caller_block_id ASC, edge_index ASC",
-      )
-      .all(calleeBlockId) as Array<Record<string, unknown>>;
-    return rows.map(mapCallEdgeRow);
+    return this.db.select().from(callEdges).where(eq(callEdges.calleeBlockId, calleeBlockId))
+      .orderBy(callEdges.callerBlockId, callEdges.edgeIndex).all();
   }
 
+  /** 查询接口或基方法对应的实现。 */
   getImplementationsOfBase(baseMethodId: string): ImplEdge[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM impl_edges WHERE base_method_id = ? ORDER BY impl_method_id ASC",
-      )
-      .all(baseMethodId) as Array<Record<string, unknown>>;
-    return rows.map(mapImplEdgeRow);
+    return this.db.select().from(implEdges).where(eq(implEdges.baseMethodId, baseMethodId))
+      .orderBy(implEdges.implMethodId).all();
   }
 
+  /** 反查实现方法对应的接口或基方法。 */
   getBasesOfImplementation(implMethodId: string): ImplEdge[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM impl_edges WHERE impl_method_id = ? ORDER BY base_method_id ASC",
-      )
-      .all(implMethodId) as Array<Record<string, unknown>>;
-    return rows.map(mapImplEdgeRow);
+    return this.db.select().from(implEdges).where(eq(implEdges.implMethodId, implMethodId))
+      .orderBy(implEdges.baseMethodId).all();
   }
 }

@@ -157,3 +157,41 @@ test("新库使用独立路径，指定旧库时保留原表和内容", (t) => {
   assert.throws(() => new MethodGraphStore(path), /Legacy/);
   assert.deepEqual(readFileSync(path), before);
 });
+
+test("Drizzle 直接读写原有 blocks.sqlite，保留布尔值和分段 JSON", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-drizzle-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "blocks.sqlite");
+
+  // 1. 用原生驱动写入改造前的存储格式。
+  const original = new DatabaseSync(path);
+  original.exec(`CREATE TABLE blocks (
+    block_id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, file_path TEXT NOT NULL,
+    ranges_json TEXT NOT NULL, signature TEXT, has_body INTEGER, digest TEXT NOT NULL, explanation_json TEXT
+  )`);
+  const ranges = [{ startLine: 9, startCol: 0, endLine: 9, endCol: 12 }];
+  const step = { text: "查询", tone: "normal", rangeIndex: 0, startOffset: 0, endOffset: 0 };
+  original.prepare("INSERT INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+    "query", "method", "query", "Repo.java", JSON.stringify(ranges), "int query();", 0, "v1",
+    JSON.stringify({ meaning: "查询", steps: [step] }),
+  );
+  original.close();
+
+  // 2. 验证旧解释可以直接读取，更新后仍使用同一份 JSON 格式。
+  const store = new MethodGraphStore(path);
+  try {
+    const block = store.getBlockById("query");
+    assert.equal(block.hasBody, false);
+    assert.deepEqual(block.ranges, ranges);
+    const explanation = store.getExplanation(block);
+    assert.equal(explanation.steps[0].startLine, 10);
+    store.saveExplanation(block, { ...explanation, meaning: "查询订单" });
+  } finally {
+    store.close();
+  }
+  const reopened = new DatabaseSync(path, { readOnly: true });
+
+  const row = reopened.prepare("SELECT explanation_json FROM blocks").get();
+  reopened.close();
+  assert.deepEqual(JSON.parse(row.explanation_json), { meaning: "查询订单", steps: [step] });
+});
