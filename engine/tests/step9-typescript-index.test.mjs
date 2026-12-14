@@ -94,9 +94,83 @@ test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置"
     // 4. 带 jsconfig 的模块也保留配置自己的文件范围。
     writeFileSync(join(root, "api", "ignored.js"), "export function ignored() {}");
     writeFileSync(join(root, "api", "jsconfig.json"), '{"include":["index.js"]}');
-    assert.equal(runCli(args, io), 0, stderr.join("\\n"));
+    assert.equal(runCli(args, io), 0, stderr.join("\n"));
     assert.equal(store.findMethods("ignored.js").length, 0);
     assert.equal(store.getBlockById(code.blockId).digest, code.digest);
+  } finally {
+    store.close();
+  }
+});
+
+test("JS 配置保留默认和继承的源码范围，过滤空模块不覆盖已有库", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-filter-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of ["tests/app/dist", "only-tests"]) mkdirSync(join(root, dir), { recursive: true });
+  const config = join(root, "tests/app/jsconfig.json");
+  writeFileSync(config, '{"exclude":["dist"]}');
+  writeFileSync(join(root, "tests/app/main.js"), "export function main() {}");
+  writeFileSync(join(root, "tests/app/extra.js"), "export function extra() {}");
+  writeFileSync(join(root, "tests/app/dist/output.js"), "export function output() {}");
+  writeFileSync(join(root, "only-tests/main.test.ts"), "export function example() {}");
+
+  const args = ["rebuild", "--project", root, "--module", "typescript:tests/app"];
+  const errors = [];
+  const io = { stdout: () => {}, stderr: (line) => errors.push(line) };
+  assert.equal(runCli(args, io), 0, errors.join("\n"));
+  const store = new MethodGraphStore(resolveDefaultDbPath(root));
+  try {
+    assert.equal(store.findMethods("output").length, 0);
+    assert.equal(store.findMethods("extra").length, 1);
+    writeFileSync(join(root, "tests/app/base.json"), '{"include":["main.js"]}');
+    writeFileSync(config, '{"extends":"./base.json"}');
+    assert.equal(runCli(args, io), 0, errors.join("\n"));
+    assert.equal(store.findMethods("extra").length, 0);
+    const [main] = store.findMethods("main");
+    store.saveExplanation(main, { meaning: "入口", steps: [] });
+
+    for (const modules of [["--module", "typescript:only-tests"], [...args.slice(3), "--module", "typescript:only-tests"]]) {
+      assert.equal(runCli([...args.slice(0, 3), ...modules], io), 1);
+      assert.match(errors.at(-1), /only-tests.*include-tests/s);
+      assert.equal(store.getExplanation(main).meaning, "入口");
+    }
+    assert.equal(existsSync(join(root, "tests/app/tsconfig.json")), false);
+  } finally {
+    store.close();
+  }
+});
+
+test("TS 保留重载实现和函数表达式，符号冲突时拒绝覆盖", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-methods-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "entry.ts");
+  writeFileSync(path, [
+    "export function save(x: string): string;",
+    "export function save(x: number): number;",
+    "export function save(x: string | number) { return x; }",
+    "export abstract class Base { abstract exec(): void; }",
+    "export const run = function () { save!(1); (save)(2); };",
+    "run();",
+    "export class Item { constructor(x: string); constructor(x: number); constructor(x: string | number) {} }",
+  ].join("\n"));
+  const args = ["rebuild", "--project", root, "--lang", "typescript"];
+  const errors = [];
+  const io = { stdout: () => {}, stderr: (line) => errors.push(line) };
+  assert.equal(runCli(args, io), 0, errors.join("\n"));
+  const store = new MethodGraphStore(resolveDefaultDbPath(root));
+  try {
+    const [save] = store.findMethods("save");
+    const [exec] = store.findMethods("exec");
+    const [run] = store.findMethods("run");
+    assert.equal(save.hasBody, true);
+    assert.equal(save.ranges[0].startLine, 2);
+    assert.equal(exec.hasBody, false);
+    assert.equal(run.kind, "method");
+    assert.deepEqual(store.getOutgoingCalls(run.blockId).map((edge) => edge.calleeBlockId), [save.blockId, save.blockId]);
+    assert.deepEqual(store.getOutgoingCalls("code:entry.ts").map((edge) => edge.calleeBlockId), [run.blockId]);
+    writeFileSync(path, "export class Job {\n  static run() {}\n  run() {}\n}");
+    assert.equal(runCli(args, io), 1);
+    assert.match(errors.at(-1), /Job#run.*entry\.ts:2.*entry\.ts:3/s);
+    assert.deepEqual(store.getBlockById(run.blockId), run);
   } finally {
     store.close();
   }

@@ -206,3 +206,20 @@ test("合并独立 Java SCIP 时先读取所有模块的定义", (t) => {
   assert.deepEqual(graph.blocks.map(({ filePath }) => filePath), ["api/Api.java", "lib/Lib.java"]);
   assert.deepEqual(graph.callEdges.map(({ callerBlockId, calleeBlockId }) => [callerBlockId, calleeBlockId]), [[apiId, libId]]);
 });
+
+test("Java 测试源码被全部过滤时报告失败", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-java-filter-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = "src/test/java/demo/Example.java";
+  writeFiles(root, { [file]: "void run() {}" });
+  const bytes = toBinary(IndexSchema, create(IndexSchema, {
+    documents: [create(DocumentSchema, {
+      relativePath: file,
+      positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+      occurrences: [occ("scip-java maven demo 1.0 demo/Example#run().", [0, 5, 8], SymbolRole.Definition, [0, 0, 13])],
+    })],
+  }));
+  assert.throws(() => extractMethodGraph(bytes, root), /no indexed source files.*--include-tests/s);
+  assert.throws(() => extractJavaGraphs([{ bytes, moduleRoot: root }], root), /no indexed source files.*--include-tests/s);
+  assert.equal(extractMethodGraph(bytes, root, { includeTests: true }).blocks.length, 1);
+});

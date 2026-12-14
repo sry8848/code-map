@@ -57,6 +57,7 @@ export function extractJavaGraphs(
   for (const { bytes, moduleRoot } of indexes) {
     const index = fromBinary(IndexSchema, bytes);
     let hasSource = false;
+    let skippedTests = false;
     for (const doc of index.documents) {
       const localPath = doc.relativePath.replaceAll("\\", "/");
       if (!localPath.endsWith(".java")) continue;
@@ -67,8 +68,11 @@ export function extractJavaGraphs(
         skippedMissing.add(relPath);
         continue;
       }
+      if (!options.includeTests && /(^|\/)src\/test\//.test(localPath)) {
+        skippedTests = true;
+        continue;
+      }
       hasSource = true;
-      if (!options.includeTests && /(^|\/)src\/test\//.test(localPath)) continue;
       if (sourceBuffers.has(relPath)) continue;
 
       if (
@@ -83,8 +87,8 @@ export function extractJavaGraphs(
       sourceBuffers.set(relPath, loadSourceBuffer(absPath));
       validDocs.push({ relPath, doc });
     }
-    if (!hasSource && requireSources) {
-      throw new Error(`Java module has no indexed source files: "${moduleRoot}".`);
+    if (!hasSource && (requireSources || skippedTests)) {
+      throw new Error(`Java module has no indexed source files: "${moduleRoot}". Use --include-tests if the module only contains test sources.`);
     }
   }
 

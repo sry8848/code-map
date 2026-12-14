@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "ts-compiler-api";
 import { ensureScipOutputDirectory } from "../scip.js";
 
 /** 以总项目根为坐标原点，一次生成所选 JS/TS 模块的 SCIP。 */
@@ -42,9 +43,9 @@ function resolveConfig(moduleRoot: string, tempDir: string, index: number): stri
   const root = moduleRoot.replaceAll("\\", "/");
   const config = join(tempDir, `${index}.json`);
   const jsconfig = join(moduleRoot, "jsconfig.json");
-  // 索引器在直接读取 jsconfig 时未启用 allowJs。继承原配置以保留 include 和 exclude。
+  // 临时配置的默认搜索目录是临时目录。先按原配置的位置解析文件范围。
   const fileSelection = existsSync(jsconfig)
-    ? { extends: jsconfig }
+    ? { extends: jsconfig, files: readJsConfigFiles(jsconfig), include: [] }
     : {
         include: [root + "/**/*"],
         exclude: ["node_modules", "dist", "build", "out", ".code-map"].map((dir) => root + "/**/" + dir + "/**"),
@@ -54,4 +55,19 @@ function resolveConfig(moduleRoot: string, tempDir: string, index: number): stri
     compilerOptions: { allowJs: true, noEmit: true },
   }), "utf8");
   return config;
+}
+
+/** 按 jsconfig 自己的位置解析继承、文件选择和默认范围。 */
+function readJsConfigFiles(path: string): string[] {
+  const formatDiagnostic = (diagnostic: ts.Diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
+  const parsed = ts.getParsedCommandLineOfConfigFile(path, { allowJs: true, noEmit: true }, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic(diagnostic) {
+      throw new Error(`Invalid jsconfig "${path}": ${formatDiagnostic(diagnostic)}`);
+    },
+  })!;
+  if (parsed.errors.length) {
+    throw new Error(`Invalid jsconfig "${path}": ${parsed.errors.map(formatDiagnostic).join("\n")}`);
+  }
+  return parsed.fileNames;
 }

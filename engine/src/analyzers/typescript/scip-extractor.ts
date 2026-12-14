@@ -6,7 +6,7 @@ import ts from "ts-compiler-api";
 import type { BlockNode, ExtractedBlockGraph, ImplEdge, SourceRange } from "../../contracts/block-graph.js";
 import { loadSourceBuffer, sliceSourceByRange, type SourceFileBuffer } from "../../graph/block-source.js";
 import {
-  containsRange, indexBlockCalls, isWithinDirectory, normalizeSymbol, readRange,
+  compareRanges, containsRange, indexBlockCalls, isWithinDirectory, normalizeSymbol, readRange,
   type CallSite, type ExtractOptions,
 } from "../scip.js";
 
@@ -20,6 +20,7 @@ interface IndexedFile {
 }
 
 const sourceExtension = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
+const testPath = /(^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 const declarationExtension = /\.d\.[cm]?ts$/i;
 
 /** 从 SCIP 和所选模块源码抽取方法、顶层片段及明确的静态关系。 */
@@ -46,8 +47,12 @@ export function extractTypeScriptGraph(
       skippedMissingFiles.add(filePath);
       continue;
     }
-    for (const root of modules) indexedModules.add(root);
-    if (!options.includeTests && /(^|\/)(?:test|tests|__tests__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(filePath)) continue;
+    // 显式选择的模块可以位于总项目的 tests 目录下。
+    const sourceModules = options.includeTests ? modules : modules.filter((root) =>
+      !testPath.test(relative(root, absPath).replaceAll("\\", "/")),
+    );
+    if (!sourceModules.length) continue;
+    for (const root of sourceModules) indexedModules.add(root);
     if (files.has(filePath)) continue;
     if (doc.positionEncoding !== PositionEncoding.UTF16CodeUnitOffsetFromLineStart) {
       throw new Error(`Unsupported position encoding in ${filePath}: ${doc.positionEncoding}`);
@@ -63,7 +68,7 @@ export function extractTypeScriptGraph(
     }
   }
   const missingModules = moduleRoots.filter((root) => !indexedModules.has(root));
-  if (missingModules.length) throw new Error(`JS/TS modules have no indexed source files: ${missingModules.join(", ")}.`);
+  if (missingModules.length) throw new Error(`JS/TS modules have no indexed source files: ${missingModules.join(", ")}. Use --include-tests if the modules only contain test sources.`);
 
   // 2. 用完整方法表解析引用，再为各块编号和计算缓存指纹。
   const graph: ExtractedBlockGraph = { blocks: [], callEdges: [], implEdges: [], skippedMissingFiles: [...skippedMissingFiles].sort() };
@@ -92,15 +97,31 @@ export function extractTypeScriptGraph(
 
 /** 读取文件语法结构，使用精确坐标匹配 SCIP 定义。 */
 function collectFile(doc: Document, filePath: string, buffer: SourceFileBuffer): IndexedFile {
-  // 1. 收集文件级箭头函数与接口签名的范围，以及直接调用的目标位置。
+  // 1. 记录具名声明的源码范围、方法体和直接调用位置。
   const source = ts.createSourceFile(filePath, buffer.text, ts.ScriptTarget.Latest, true);
-  const namedDeclarations = new Map<number, { range: SourceRange; hasBody: boolean }>();
+  const namedDeclarations = new Map<number, { range: SourceRange; hasBody: boolean; fileFunction?: boolean }>();
   const callEnds = new Set<number>();
   function visit(node: ts.Node): void {
-    if (ts.isMethodSignature(node)) {
-      namedDeclarations.set(node.name.getStart(source), { range: nodeRange(source, node), hasBody: false });
+    if (ts.isMethodSignature(node) || ts.isMethodDeclaration(node) ||
+        ts.isFunctionDeclaration(node) || ts.isConstructorDeclaration(node)) {
+      const name = ts.isConstructorDeclaration(node)
+        ? node.getChildren(source).find((child) => child.kind === ts.SyntaxKind.ConstructorKeyword)
+        : node.name;
+      if (name) {
+        namedDeclarations.set(name.getStart(source), {
+          range: nodeRange(source, node),
+          hasBody: !ts.isMethodSignature(node) && node.body !== undefined,
+        });
+      }
     }
-    if (ts.isCallExpression(node) || ts.isNewExpression(node)) callEnds.add(node.expression.end);
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      // 括号和非空断言改变表达式末尾，SCIP 仍指向里面的符号。
+      let target: ts.Expression = node.expression;
+      while (ts.isParenthesizedExpression(target) || ts.isNonNullExpression(target)) {
+        target = target.expression;
+      }
+      callEnds.add(target.end);
+    }
     ts.forEachChild(node, visit);
   }
   visit(source);
@@ -108,9 +129,9 @@ function collectFile(doc: Document, filePath: string, buffer: SourceFileBuffer):
     if (!ts.isVariableStatement(statement)) continue;
     const declarations = statement.declarationList.declarations;
     for (const declaration of declarations) {
-      if (ts.isIdentifier(declaration.name) && declaration.initializer && ts.isArrowFunction(declaration.initializer)) {
+      if (ts.isIdentifier(declaration.name) && isFunctionInitializer(declaration.initializer)) {
         const range = nodeRange(source, declarations.length === 1 ? statement : declaration);
-        namedDeclarations.set(declaration.name.getStart(source), { range, hasBody: true });
+        namedDeclarations.set(declaration.name.getStart(source), { range, hasBody: true, fileFunction: true });
       }
     }
   }
@@ -123,14 +144,27 @@ function collectFile(doc: Document, filePath: string, buffer: SourceFileBuffer):
     const nameRange = readRange(occurrence.typedRange, occurrence.range);
     if (!nameRange) continue;
     const declaration = namedDeclarations.get(buffer.lineStarts[nameRange.startLine] + nameRange.startCol);
-    const range = declaration?.range ?? readRange(occurrence.typedEnclosingRange, occurrence.enclosingRange);
-    if ((!declaration && !occurrence.symbol.endsWith(").")) || !range ||
-        !containsRange(range, nameRange) || containsRange(nameRange, range)) continue;
+    if (!declaration?.fileFunction && !occurrence.symbol.endsWith(").")) continue;
+    const enclosingRange = readRange(occurrence.typedEnclosingRange, occurrence.enclosingRange);
+    const range = declaration?.fileFunction ? declaration.range : enclosingRange ?? declaration?.range;
+    if (!range || !containsRange(range, nameRange) || containsRange(nameRange, range)) continue;
 
     const blockId = normalizeSymbol(occurrence.symbol, filePath);
     const name = sliceSourceByRange(buffer, nameRange).trim();
     const hasBody = declaration?.hasBody ?? true;
-    if (methods.get(blockId)?.hasBody && !hasBody) continue;
+    // 重载签名共享符号。优先选实现，两个不同方法体无法靠同一符号区分。
+    const previous = methods.get(blockId);
+    if (previous) {
+      const previousRange = previous.ranges[0];
+      const order = compareRanges(previousRange, range);
+      if (previous.hasBody && hasBody && order !== 0) {
+        throw new Error(
+          `SCIP symbol "${blockId}" has multiple method bodies at ${filePath}:${previousRange.startLine + 1}:${previousRange.startCol + 1} ` +
+          `and ${filePath}:${range.startLine + 1}:${range.startCol + 1}.`,
+        );
+      }
+      if ((previous.hasBody && !hasBody) || (previous.hasBody === hasBody && order <= 0)) continue;
+    }
     methods.set(blockId, {
       blockId, kind: "method", name, filePath, ranges: [range], hasBody,
       signature: signatures.get(occurrence.symbol) || name,
@@ -214,9 +248,14 @@ function isTopLevelExecutable(statement: ts.Statement): boolean {
   }
 }
 
-/** 将变量初始化和独立收录的文件级箭头函数区分开。 */
+/** 识别可单独收录的文件级函数表达式。 */
+function isFunctionInitializer(initializer: ts.Expression | undefined): boolean {
+  return initializer !== undefined && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer));
+}
+
+/** 将变量初始化和独立收录的文件级函数区分开。 */
 function hasRuntimeInitializer(declaration: ts.VariableDeclaration): boolean {
-  return declaration.initializer !== undefined && !ts.isArrowFunction(declaration.initializer);
+  return declaration.initializer !== undefined && !isFunctionInitializer(declaration.initializer);
 }
 
 /** 只接收明确的调用表达式，将调用位置归到最内层方法或顶层片段。 */
