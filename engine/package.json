@@ -6,8 +6,8 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
+    "build": "node ./node_modules/typescript/bin/tsc",
     "test": "node --test",
     "schema": "drizzle-kit export --dialect sqlite --schema src/storage/schema.ts > schema.sql"
   },
@@ -20,7 +20,9 @@
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@scip-code/scip": "^0.10.0",
+    "@sourcegraph/scip-typescript": "0.6.2",
     "better-sqlite3": "13.2.0",
-    "drizzle-orm": "0.45.4"
+    "drizzle-orm": "0.45.4",
+    "ts-compiler-api": "npm:typescript@6.0.3"
   }
 }

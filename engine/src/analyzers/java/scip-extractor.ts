@@ -1,88 +1,29 @@
-import { computeBlockDigest, loadSourceBuffer, sliceSourceByRange, type SourceFileBuffer } from "../../graph/block-source.js";
+import { loadSourceBuffer, sliceSourceByRange, type SourceFileBuffer } from "../../graph/block-source.js";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { relative, resolve } from "node:path";
 import { fromBinary } from "@bufbuild/protobuf";
 import {
   IndexSchema,
   PositionEncoding,
   SymbolRole,
-  type Occurrence,
+  type Document,
 } from "@scip-code/scip";
 import type {
   CallEdge,
   ExtractedBlockGraph,
   ImplEdge,
   BlockNode,
-  SourceRange,
 } from "../../contracts/block-graph.js";
 
-export interface ExtractOptions {
-  /** 是否纳入 src/test/ 下的测试源码，默认 false */
-  includeTests?: boolean;
-}
+import {
+  compareRanges, containsRange, indexBlockCalls, isWithinDirectory, normalizeSymbol, readRange,
+  type CallSite, type ExtractOptions,
+} from "../scip.js";
 
-function readRange(
-  typed: Occurrence["typedRange"] | Occurrence["typedEnclosingRange"],
-  compact: readonly number[],
-): SourceRange | null {
-  if (typed.case === "singleLineRange" || typed.case === "singleLineEnclosingRange") {
-    const v = typed.value;
-    return {
-      startLine: v.line,
-      startCol: v.startCharacter,
-      endLine: v.line,
-      endCol: v.endCharacter,
-    };
-  }
-  if (typed.case === "multiLineRange" || typed.case === "multiLineEnclosingRange") {
-    const v = typed.value;
-    return {
-      startLine: v.startLine,
-      startCol: v.startCharacter,
-      endLine: v.endLine,
-      endCol: v.endCharacter,
-    };
-  }
-  if (compact.length === 3) {
-    return {
-      startLine: compact[0],
-      startCol: compact[1],
-      endLine: compact[0],
-      endCol: compact[2],
-    };
-  }
-  if (compact.length === 4) {
-    return {
-      startLine: compact[0],
-      startCol: compact[1],
-      endLine: compact[2],
-      endCol: compact[3],
-    };
-  }
-  return null;
-}
-
-function containsRange(outer: SourceRange, inner: SourceRange): boolean {
-  const startsInside =
-    inner.startLine > outer.startLine ||
-    (inner.startLine === outer.startLine && inner.startCol >= outer.startCol);
-  const endsInside =
-    inner.endLine < outer.endLine ||
-    (inner.endLine === outer.endLine && inner.endCol <= outer.endCol);
-  return startsInside && endsInside;
-}
-
-function normalizeSymbol(symbol: string, filePath: string): string {
-  return symbol.startsWith("local ") ? `local:${filePath}#${symbol}` : symbol;
-}
-
-function compareRanges(a: SourceRange, b: SourceRange): number {
-  return (
-    a.startLine - b.startLine ||
-    a.startCol - b.startCol ||
-    a.endLine - b.endLine ||
-    a.endCol - b.endCol
-  );
+/** 一个 Java 索引及其生成时使用的模块根目录。 */
+export interface JavaIndex {
+  bytes: Uint8Array;
+  moduleRoot: string;
 }
 
 function extractOwnerTypeSymbol(methodSymbol: string): string | null {
@@ -98,37 +39,53 @@ export function extractMethodGraph(
   projectRoot: string,
   options: ExtractOptions = {},
 ): ExtractedBlockGraph {
-  const index = fromBinary(IndexSchema, scipBytes);
-  const includeTests = options.includeTests ?? false;
+  return extractJavaGraphs([{ bytes: scipBytes, moduleRoot: projectRoot }], projectRoot, options, false);
+}
 
+/** 先收集全部 Java 模块的定义，再解析跨模块调用和实现。 */
+export function extractJavaGraphs(
+  indexes: JavaIndex[],
+  projectRoot: string,
+  options: ExtractOptions = {},
+  requireSources = true,
+): ExtractedBlockGraph {
   const skippedMissing = new Set<string>();
   const sourceBuffers = new Map<string, SourceFileBuffer>();
-  const validDocs: Array<{ relPath: string; doc: (typeof index.documents)[number] }> = [];
+  const validDocs: Array<{ relPath: string; doc: Document }> = [];
 
-  for (const doc of index.documents) {
-    const relPath = doc.relativePath.replaceAll("\\", "/");
-    if (!relPath.endsWith(".java")) continue;
-    if (!includeTests && /(^|\/)src\/test\//.test(relPath)) continue;
+  // 1. 把各 SCIP 文档路径转换成总项目根的相对路径。
+  for (const { bytes, moduleRoot } of indexes) {
+    const index = fromBinary(IndexSchema, bytes);
+    let hasSource = false;
+    for (const doc of index.documents) {
+      const localPath = doc.relativePath.replaceAll("\\", "/");
+      if (!localPath.endsWith(".java")) continue;
+      const absPath = resolve(moduleRoot, localPath);
+      if (!isWithinDirectory(moduleRoot, absPath)) continue;
+      const relPath = relative(projectRoot, absPath).replaceAll("\\", "/");
+      if (!existsSync(absPath)) {
+        skippedMissing.add(relPath);
+        continue;
+      }
+      hasSource = true;
+      if (!options.includeTests && /(^|\/)src\/test\//.test(localPath)) continue;
+      if (sourceBuffers.has(relPath)) continue;
 
-    if (
-      doc.positionEncoding !== PositionEncoding.UTF16CodeUnitOffsetFromLineStart &&
-      !(
-        doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding &&
-        index.metadata?.toolInfo?.name === "scip-java"
-      )
-    ) {
-      throw new Error(`Unsupported position encoding in ${relPath}: ${doc.positionEncoding}`);
-    }
-
-    const absPath = join(projectRoot, relPath);
-    if (!existsSync(absPath)) {
-      skippedMissing.add(relPath);
-      continue;
-    }
-    if (!sourceBuffers.has(relPath)) {
+      if (
+        doc.positionEncoding !== PositionEncoding.UTF16CodeUnitOffsetFromLineStart &&
+        !(
+          doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding &&
+          index.metadata?.toolInfo?.name === "scip-java"
+        )
+      ) {
+        throw new Error(`Unsupported position encoding in ${relPath}: ${doc.positionEncoding}`);
+      }
       sourceBuffers.set(relPath, loadSourceBuffer(absPath));
+      validDocs.push({ relPath, doc });
     }
-    validDocs.push({ relPath, doc });
+    if (!hasSource && requireSources) {
+      throw new Error(`Java module has no indexed source files: "${moduleRoot}".`);
+    }
   }
 
   const methodMap = new Map<string, BlockNode>();
@@ -169,6 +126,10 @@ export function extractMethodGraph(
       const fallbackSig = rawSlice.split(/\r?\n/)[0]?.trim() ?? name;
       const signature = symInfo?.signatureDocumentation?.text?.trim() || fallbackSig;
 
+      const previous = methodMap.get(blockId);
+      if (previous && previous.filePath !== relPath) {
+        throw new Error(`SCIP symbol "${blockId}" is defined in "${previous.filePath}" and "${relPath}".`);
+      }
       methodMap.set(blockId, {
         blockId,
         name,
@@ -209,10 +170,7 @@ export function extractMethodGraph(
     bodyMethodsByFile.set(m.filePath, list);
   }
 
-  const rawCallsByCaller = new Map<
-    string,
-    Array<{ calleeBlockId: string; range: SourceRange }>
-  >();
+  const rawCallsByCaller = new Map<string, CallSite[]>();
 
   for (const { relPath, doc } of validDocs) {
     for (const sym of doc.symbols) {
@@ -283,7 +241,7 @@ export function extractMethodGraph(
       if (!owner) continue;
 
       const list = rawCallsByCaller.get(owner.blockId) ?? [];
-      list.push({ calleeBlockId: targetId, range: refRange });
+      list.push({ calleeBlockId: targetId, range: refRange, rangeIndex: 0 });
       rawCallsByCaller.set(owner.blockId, list);
     }
   }
@@ -291,27 +249,8 @@ export function extractMethodGraph(
   // 第 3 遍：排序生成稳定的 callEdges，并为全部真实源码方法（含接口/抽象纯声明方法）计算内容指纹 digest
   const callEdges: CallEdge[] = [];
   for (const method of methodMap.values()) {
-    const rawCalls = method.hasBody ? (rawCallsByCaller.get(method.blockId) ?? []) : [];
-    rawCalls.sort(
-      (a, b) =>
-        compareRanges(a.range, b.range) ||
-        a.calleeBlockId.localeCompare(b.calleeBlockId),
-    );
-
-    const methodEdges: CallEdge[] = rawCalls.map((item, idx) => ({
-      callerBlockId: method.blockId,
-      edgeIndex: idx,
-      calleeBlockId: item.calleeBlockId,
-      rangeIndex: 0,
-      relLine: item.range.startLine - method.ranges[0].startLine,
-      line: item.range.startLine,
-      startCol: item.range.startCol,
-      endCol: item.range.endCol,
-    }));
-    callEdges.push(...methodEdges);
-
-    const rawSource = rawMethodSources.get(method.blockId)!;
-    method.digest = computeBlockDigest(method.blockId, [rawSource], methodEdges);
+    const rawCalls = rawCallsByCaller.get(method.blockId) ?? [];
+    callEdges.push(...indexBlockCalls(method, [rawMethodSources.get(method.blockId)!], rawCalls));
   }
 
   const methods = [...methodMap.values()].sort(

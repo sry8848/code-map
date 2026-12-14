@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import {
   generateScipIndex,
   getLanguageAnalyzer,
+  indexSelectedModules,
   resolveDefaultScipPath,
   type SupportedLanguage,
 } from "../analyzers/index.js";
@@ -72,7 +73,8 @@ export {
 };
 
 const USAGE = `Usage:
-  node dist/app/index.js rebuild  --project <dir> [--lang <java>] [--scip <index.scip>] [--db <blocks.sqlite>] [--include-tests]
+  node dist/app/index.js rebuild  --project <dir> [--lang <java|typescript>] [--scip <index.scip>] [--db <blocks.sqlite>] [--include-tests]
+  node dist/app/index.js rebuild  --project <dir> --module <language:directory> [--module <language:directory> ...] [--db <blocks.sqlite>] [--include-tests]
   node dist/app/index.js find     --project <dir> --query <keyword> [--limit <n>] [--db <blocks.sqlite>]
   node dist/app/index.js subgraph --project <dir> --method <selector> [--depth <n>] [--db <blocks.sqlite>]
   node dist/app/index.js source   --project <dir> --method <selector> [--method <selector2> ...] [--db <blocks.sqlite>]
@@ -116,6 +118,22 @@ function readPrepareSelectors(methods: string[] | undefined, inputPath: string |
   return selectors;
 }
 
+/** 沿用单项目模式，读取指定索引或为所选语言生成索引。 */
+function indexSingleProject(projectRoot: string, language: string, existingScip: string | undefined, includeTests: boolean) {
+  // 1. 预生成 SCIP 和现场生成使用同一个提取入口。
+  const analyzer = getLanguageAnalyzer(language);
+  const scipPath = existingScip ? resolve(existingScip) : resolveDefaultScipPath(projectRoot);
+  if (existingScip) {
+    if (!existsSync(scipPath)) throw new Error(`SCIP index file does not exist: "${scipPath}".`);
+  } else {
+    analyzer.indexScip(projectRoot, scipPath);
+  }
+
+  // 2. 保留原有单项目输出字段。
+  const graph = analyzer.extractGraph(readFileSync(scipPath), projectRoot, { includeTests });
+  return { graph, language, scipPath, generatedScip: !existingScip };
+}
+
 export function runCli(argv: readonly string[], io: CliIo = {}): number {
   const writeOut = io.stdout ?? ((text: string) => console.log(text));
   const writeErr = io.stderr ?? ((text: string) => console.error(text));
@@ -132,7 +150,8 @@ export function runCli(argv: readonly string[], io: CliIo = {}): number {
       args: argv.slice(1),
       options: {
         project: { type: "string" },
-        lang: { type: "string", default: "java" },
+        lang: { type: "string" },
+        module: { type: "string", multiple: true },
         scip: { type: "string" },
         db: { type: "string" },
         query: { type: "string" },
@@ -171,37 +190,29 @@ export function runCli(argv: readonly string[], io: CliIo = {}): number {
 
     switch (subcommand) {
       case "rebuild": {
-        const language = parsed.values.lang ?? "java";
-        const analyzer = getLanguageAnalyzer(language);
-        let scipPath: string;
-        let generatedScip = false;
-
-        if (parsed.values.scip) {
-          scipPath = resolve(parsed.values.scip);
-          if (!existsSync(scipPath)) {
-            throw new Error(`SCIP index file does not exist: "${scipPath}"`);
-          }
-        } else {
-          scipPath = resolveDefaultScipPath(projectRoot);
-          analyzer.indexScip(projectRoot, scipPath);
-          generatedScip = true;
+        const includeTests = parsed.values["include-tests"];
+        const modules = parsed.values.module;
+        if (modules && (parsed.values.lang !== undefined || parsed.values.scip !== undefined)) {
+          throw new Error('Use "--module" without "--lang" or "--scip".');
         }
 
-        const extracted = analyzer.extractGraph(readFileSync(scipPath), projectRoot, {
-          includeTests: parsed.values["include-tests"],
-        });
+        // 1. 先读取或生成全部静态图，确保索引失败时现有库仍可用。
+        const indexed = modules
+          ? indexSelectedModules(projectRoot, modules, { includeTests })
+          : indexSingleProject(projectRoot, parsed.values.lang ?? "java", parsed.values.scip, includeTests);
+        const { graph, ...details } = indexed;
+
+        // 2. 合并后的底图只写一次，保留 SQLite 中可复用的解释。
         const store = new MethodGraphStore(dbPath);
         try {
-          store.rebuildStaticGraph(extracted);
+          store.rebuildStaticGraph(graph);
           writeOut(
             JSON.stringify(
               {
-                language,
+                ...details,
                 dbPath,
-                scipPath,
-                generatedScip,
                 stats: store.getStats(),
-                skippedMissingFiles: extracted.skippedMissingFiles,
+                skippedMissingFiles: graph.skippedMissingFiles,
               },
               null,
               2,

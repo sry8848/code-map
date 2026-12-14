@@ -11,8 +11,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureScipOutputDirectory } from "../scip.js";
 import type { JavacWrapperConfig } from "./javac-scip-wrapper.js";
 
 export interface ScipIndexOptions {
@@ -28,17 +29,6 @@ interface ExecResult {
 }
 
 const SCIP_JAVA_WIN_ARTIFACT = "com.sourcegraph:scip-java_2.13:0.12.3";
-
-function ensureScipOutputDirectory(outputScipPath: string): void {
-  const dir = dirname(outputScipPath);
-  mkdirSync(dir, { recursive: true });
-  if (basename(dir) === ".code-map") {
-    const gitignorePath = join(dir, ".gitignore");
-    if (!existsSync(gitignorePath)) {
-      writeFileSync(gitignorePath, "*\n", "utf8");
-    }
-  }
-}
 
 function buildChildEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };

@@ -15,7 +15,7 @@ import {
   SymbolRole,
   ToolInfoSchema,
 } from "@scip-code/scip";
-import { extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
+import { extractJavaGraphs, extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
 
 function writeFiles(root, files) {
   for (const [rel, content] of Object.entries(files)) {
@@ -170,3 +170,39 @@ test(
     );
   },
 );
+
+test("合并独立 Java SCIP 时先读取所有模块的定义", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codemap-java-modules-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const apiId = "scip-java maven api 1.0 demo/Api#run().";
+  const libId = "scip-java maven lib 1.0 demo/Lib#save().";
+
+  // 1. 模拟两个真实索引分别持有调用方与目标的定义。
+  writeFiles(root, {
+    "api/Api.java": "void run() { save(); }",
+    "lib/Lib.java": "void save() {}",
+  });
+  const indexes = [
+    { module: "api", file: "Api.java", occurrences: [
+      occ(apiId, [0, 5, 8], SymbolRole.Definition, [0, 0, 22]),
+      occ(libId, [0, 13, 17]),
+    ] },
+    { module: "lib", file: "Lib.java", occurrences: [
+      occ(libId, [0, 5, 9], SymbolRole.Definition, [0, 0, 14]),
+    ] },
+  ].map(({ module, file, occurrences }) => ({
+    moduleRoot: join(root, module),
+    bytes: toBinary(IndexSchema, create(IndexSchema, {
+      documents: [create(DocumentSchema, {
+        relativePath: file,
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+        occurrences,
+      })],
+    })),
+  }));
+
+  // 2. API 模块排在库模块之前，方法引用仍能链接到稍后读入的定义。
+  const graph = extractJavaGraphs(indexes, root);
+  assert.deepEqual(graph.blocks.map(({ filePath }) => filePath), ["api/Api.java", "lib/Lib.java"]);
+  assert.deepEqual(graph.callEdges.map(({ callerBlockId, calleeBlockId }) => [callerBlockId, calleeBlockId]), [[apiId, libId]]);
+});

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   generateScipIndex,
+  MethodGraphStore,
+  resolveDefaultDbPath,
   getLanguageAnalyzer,
   resolveDefaultScipPath,
   runCli,
@@ -58,7 +60,9 @@ test("Step 5 indexer error handling: creates .code-map/.gitignore and surfaces c
 
 test("Step 5 real Maven -> scip-java -> SQLite end-to-end (rebuild without --scip)", () => {
   // 故意包含空格与中文字符，验证 Windows 子进程路径转义与 SCIP 编码兼容性
-  const projectDir = mkdtempSync(join(tmpdir(), "codemap 中文 maven "));
+  const root = mkdtempSync(join(tmpdir(), "codemap 中文 maven "));
+  const projectDir = join(root, "server");
+  mkdirSync(projectDir);
   try {
     writeFileSync(
       join(projectDir, "pom.xml"),
@@ -142,10 +146,22 @@ public class OrderController {
     const outLogs = [];
     const errLogs = [];
     let rebuildCode;
+    let mixedCode;
+    const mixedOut = [];
     try {
       rebuildCode = runCli(["rebuild", "--project", projectDir], {
         stdout: (s) => outLogs.push(s),
         stderr: (s) => errLogs.push(s),
+      });
+
+      // 同一份真实 Java 工程作为混合项目的子模块，与 TS 一起入库。
+      const apiDir = join(root, "api");
+      mkdirSync(apiDir);
+      writeFileSync(join(apiDir, "package.json"), '{"name":"mini-api","version":"1.0.0"}');
+      writeFileSync(join(apiDir, "index.ts"), "export function start() {}\nstart();\n");
+      mixedCode = runCli(["rebuild", "--project", root, "--module", "java:server", "--module", "typescript:api"], {
+        stdout: (line) => mixedOut.push(line),
+        stderr: (line) => errLogs.push(line),
       });
     } finally {
       if (prevCustomBin === undefined) delete process.env.CODE_MAP_SCIP_JAVA_BIN;
@@ -199,7 +215,21 @@ public class OrderController {
     const srcRes = JSON.parse(outLogs.join("\n"));
     assert.equal(srcRes[0].stale, false);
     assert.match(srcRes[0].numberedSource, /return orderService\.placeOrder\(item\);/);
+    // 4. 混合库中可同时定位两种语言，Java 路径带模块前缀。
+    assert.equal(mixedCode, 0, errLogs.join("\n"));
+    assert.equal(JSON.parse(mixedOut[0]).stats.blocks, 7);
+    const mixed = new MethodGraphStore(resolveDefaultDbPath(root));
+    try {
+      const blockId = srcRes[0].method.blockId;
+      assert.equal(mixed.getBlockById(blockId).filePath, "server/src/main/java/com/example/order/OrderController.java");
+      const code = mixed.getBlockById("code:api/index.ts");
+      assert.equal(code.kind, "code");
+      const [edge] = mixed.getOutgoingCalls(code.blockId);
+      assert.equal(mixed.getBlockById(edge.calleeBlockId).name, "start");
+    } finally {
+      mixed.close();
+    }
   } finally {
-    rmSync(projectDir, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
