@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runCli, MethodGraphStore, resolveDefaultDbPath } from "../dist/app/index.js";
+import { runCli, BlockGraphStore, resolveDefaultDbPath } from "../dist/app/index.js";
 
 test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置", (t) => {
   const root = mkdtempSync(join(tmpdir(), "codemap-js ts 中文 "));
@@ -37,7 +37,7 @@ test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置"
   ].join("\n");
   writeFileSync(api, apiSource);
 
-  const args = ["rebuild", "--project", root, "--module", "typescript:lib", "--module", "typescript:api"];
+  const args = ["index", "--project", root, "--module", "typescript:lib", "--module", "typescript:api"];
   const stdout = [];
   const stderr = [];
   const io = { stdout: (line) => stdout.push(line), stderr: (line) => stderr.push(line) };
@@ -46,10 +46,10 @@ test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置"
   assert.equal(existsSync(join(root, "api", "tsconfig.json")), false);
 
   // 2. 从实际数据库读回块、调用位置和接口实现。
-  const store = new MethodGraphStore(resolveDefaultDbPath(root));
+  const store = new BlockGraphStore(resolveDefaultDbPath(root));
   try {
-    const lib = store.findMethods("lib/index.ts");
-    const js = store.findMethods("api/index.js");
+    const lib = store.findBlocks("lib/index.ts");
+    const js = store.findBlocks("api/index.js");
     const [code] = js.filter(({ kind }) => kind === "code");
     assert.equal(js.filter(({ kind }) => kind === "code").length, 1);
     assert.deepEqual(code.ranges.map(({ startLine, endLine }) => [startLine, endLine]), [[2, 2], [4, 6]]);
@@ -68,7 +68,7 @@ test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置"
     assert.deepEqual(targets(call), [save.blockId]);
     assert.deepEqual(targets(work), [call.blockId]);
     assert.deepEqual(store.getImplementationsOfBase(job.blockId).map(({ implMethodId }) => implMethodId), [work.blockId]);
-    const local = store.findMethods("lib/local.ts");
+    const local = store.findBlocks("lib/local.ts");
     assert.deepEqual(local.map(({ name }) => name), ["outer"]);
     assert.deepEqual(targets(local[0]), [save.blockId]);
     const taskEdge = store.getOutgoingCalls(code.blockId)[1];
@@ -95,7 +95,7 @@ test("使用真实 SCIP 合并 TS 和无配置 JS，记录调用及分段位置"
     writeFileSync(join(root, "api", "ignored.js"), "export function ignored() {}");
     writeFileSync(join(root, "api", "jsconfig.json"), '{"include":["index.js"]}');
     assert.equal(runCli(args, io), 0, stderr.join("\n"));
-    assert.equal(store.findMethods("ignored.js").length, 0);
+    assert.equal(store.findBlocks("ignored.js").length, 0);
     assert.equal(store.getBlockById(code.blockId).digest, code.digest);
   } finally {
     store.close();
@@ -113,19 +113,19 @@ test("JS 配置保留默认和继承的源码范围，过滤空模块不覆盖�
   writeFileSync(join(root, "tests/app/dist/output.js"), "export function output() {}");
   writeFileSync(join(root, "only-tests/main.test.ts"), "export function example() {}");
 
-  const args = ["rebuild", "--project", root, "--module", "typescript:tests/app"];
+  const args = ["index", "--project", root, "--module", "typescript:tests/app"];
   const errors = [];
   const io = { stdout: () => {}, stderr: (line) => errors.push(line) };
   assert.equal(runCli(args, io), 0, errors.join("\n"));
-  const store = new MethodGraphStore(resolveDefaultDbPath(root));
+  const store = new BlockGraphStore(resolveDefaultDbPath(root));
   try {
-    assert.equal(store.findMethods("output").length, 0);
-    assert.equal(store.findMethods("extra").length, 1);
+    assert.equal(store.findBlocks("output").length, 0);
+    assert.equal(store.findBlocks("extra").length, 1);
     writeFileSync(join(root, "tests/app/base.json"), '{"include":["main.js"]}');
     writeFileSync(config, '{"extends":"./base.json"}');
     assert.equal(runCli(args, io), 0, errors.join("\n"));
-    assert.equal(store.findMethods("extra").length, 0);
-    const [main] = store.findMethods("main");
+    assert.equal(store.findBlocks("extra").length, 0);
+    const [main] = store.findBlocks("main");
     store.saveExplanation(main, { meaning: "入口", steps: [] });
 
     for (const modules of [["--module", "typescript:only-tests"], [...args.slice(3), "--module", "typescript:only-tests"]]) {
@@ -152,15 +152,15 @@ test("TS 保留重载实现和函数表达式，符号冲突时拒绝覆盖", (t
     "run();",
     "export class Item { constructor(x: string); constructor(x: number); constructor(x: string | number) {} }",
   ].join("\n"));
-  const args = ["rebuild", "--project", root, "--lang", "typescript"];
+  const args = ["index", "--project", root, "--lang", "typescript"];
   const errors = [];
   const io = { stdout: () => {}, stderr: (line) => errors.push(line) };
   assert.equal(runCli(args, io), 0, errors.join("\n"));
-  const store = new MethodGraphStore(resolveDefaultDbPath(root));
+  const store = new BlockGraphStore(resolveDefaultDbPath(root));
   try {
-    const [save] = store.findMethods("save");
-    const [exec] = store.findMethods("exec");
-    const [run] = store.findMethods("run");
+    const [save] = store.findBlocks("save");
+    const [exec] = store.findBlocks("exec");
+    const [run] = store.findBlocks("run");
     assert.equal(save.hasBody, true);
     assert.equal(save.ranges[0].startLine, 2);
     assert.equal(exec.hasBody, false);

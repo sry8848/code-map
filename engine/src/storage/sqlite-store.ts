@@ -1,7 +1,8 @@
-import type { MethodExplanation } from "../explain/explain-service.js";
+import { containsStepLines } from "../graph/block-source.js";
+import type { BlockExplanation } from "../explain/explain-service.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { and, count, desc, eq, getTableColumns, isNotNull, like, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, getTableColumns, isNotNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { blocks, callEdges, implEdges, type CachedExplanation } from "./schema.js";
 import type {
@@ -37,19 +38,21 @@ function ensureDbDirectory(dbPath: string): void {
 
 export interface StoredBlock extends BlockNode {
   cached: boolean;
+  meaning: string | null;
 }
 
 // 概要查询只判断解释是否存在，不加载整段 JSON。
 const { explanation, ...blockColumns } = getTableColumns(blocks);
-const summary = { ...blockColumns, cached: sql`${explanation} is not null`.mapWith(Boolean) };
+const meaning = sql<string | null>`json_extract(${explanation}, '$.meaning')`;
+const summary = { ...blockColumns, cached: sql`${explanation} is not null`.mapWith(Boolean), meaning };
 const firstLine = sql`json_extract(${blocks.ranges}, '$[0].startLine')`;
 
 /** 将 SQLite 的可空列转换为内部块的可选字段。 */
-function toBlock(row: Omit<typeof blocks.$inferSelect, "explanation"> & { cached: boolean }): StoredBlock {
+function toBlock(row: Omit<typeof blocks.$inferSelect, "explanation"> & Pick<StoredBlock, "cached" | "meaning">): StoredBlock {
   return { ...row, signature: row.signature ?? undefined, hasBody: row.hasBody ?? undefined };
 }
 
-export class MethodGraphStore {
+export class BlockGraphStore {
   private readonly db;
 
   /** 打开指定数据库，仅在首次创建时执行由 Drizzle Kit 生成的表结构。 */
@@ -61,7 +64,7 @@ export class MethodGraphStore {
     const tables = client.pragma("table_list") as { name: string }[];
     if (tables.some(({ name }) => name === "methods")) {
       client.close();
-      throw new Error("Legacy method database. Rebuild using a new blocks.sqlite file.");
+      throw new Error("Legacy method database. Run the index command using a new blocks.sqlite file.");
     }
 
     // 2. 已有 blocks.sqlite 继续使用原表和缓存。
@@ -101,7 +104,7 @@ export class MethodGraphStore {
   }
 
   /** 将解释中的文件行号转成相对于各自片段的偏移，再写入当前块。 */
-  saveExplanation(block: BlockNode, explanation: MethodExplanation): void {
+  saveExplanation(block: BlockNode, explanation: BlockExplanation): void {
     // 1. AI 使用从 1 开始的文件行号，片段范围从 0 开始。
     const steps = explanation.steps.map(({ startLine, endLine, text, tone, calls }) => {
       const step = { text, tone, calls };
@@ -110,11 +113,7 @@ export class MethodGraphStore {
           !Number.isInteger(startLine) || !Number.isInteger(endLine)) {
         throw new RangeError("Step startLine and endLine must both be integers.");
       }
-      // 左闭右开范围结束在第 0 列时，该行没有属于此段的代码。
-      const rangeIndex = block.ranges.findIndex((range) =>
-        startLine > range.startLine && startLine <= endLine &&
-        endLine <= range.endLine + (range.endCol === 0 ? 0 : 1),
-      );
+      const rangeIndex = block.ranges.findIndex((range) => containsStepLines(range, startLine, endLine));
       if (rangeIndex < 0) throw new RangeError(`Step lines ${startLine}-${endLine} must be within one source range.`);
       const firstLine = block.ranges[rangeIndex].startLine + 1;
       return { ...step, rangeIndex, startOffset: startLine - firstLine, endOffset: endLine - firstLine };
@@ -126,7 +125,7 @@ export class MethodGraphStore {
   }
 
   /** 读取当前块的解释，根据最新片段位置恢复文件行号。 */
-  getExplanation(block: BlockNode): MethodExplanation | null {
+  getExplanation(block: BlockNode): BlockExplanation | null {
     // 1. 只加载匹配当前指纹的解释。
     const cached = this.db.select({ explanation }).from(blocks)
       .where(and(eq(blocks.blockId, block.blockId), eq(blocks.digest, block.digest))).get()?.explanation;
@@ -158,19 +157,23 @@ export class MethodGraphStore {
     return row ? toBlock(row) : null;
   }
 
-  /** 按名称、符号、签名和路径检索，名称完全相同的块优先。 */
-  findMethods(keyword: string, limit: number = 30): StoredBlock[] {
-    const pattern = `%${keyword}%`;
+  /** 按名称、符号、签名、路径和解释简介检索，名称完全相同的块优先。 */
+  findBlocks(keyword: string, limit: number = 30): StoredBlock[] {
+    // 百分号和下划线也可能出现在块名中，所以按字面文本匹配。
+    const contains = (column: SQLWrapper) =>
+      sql`instr(lower(${column}), lower(${keyword})) > 0`;
     const exactName = eq(blocks.name, keyword);
     return this.db.select(summary).from(blocks)
-      .where(or(exactName, like(blocks.blockId, pattern), like(blocks.signature, pattern), like(blocks.filePath, pattern)))
-      .orderBy(desc(exactName), blocks.filePath, firstLine).limit(limit).all().map(toBlock);
+      .where(or(exactName, contains(blocks.name), contains(blocks.blockId), contains(blocks.signature),
+        contains(blocks.filePath), contains(meaning)))
+      .orderBy(desc(exactName), blocks.filePath, firstLine, blocks.blockId).limit(limit).all().map(toBlock);
   }
 
-  /** 按简写选择器查找候选方法，按源码位置排序。 */
-  findMethodsByDescriptorPrefix(descriptorPrefix: string): StoredBlock[] {
-    return this.db.select(summary).from(blocks).where(like(blocks.blockId, `%${descriptorPrefix}(%`))
-      .orderBy(blocks.filePath, firstLine).all().map(toBlock);
+  /** 按文件路径读取顶层代码块概要，用于方法查询时附带上下文。 */
+  getCodeBlocksInFile(filePath: string): StoredBlock[] {
+    return this.db.select(summary).from(blocks)
+      .where(and(eq(blocks.filePath, filePath), eq(blocks.kind, "code")))
+      .orderBy(firstLine, blocks.blockId).all().map(toBlock);
   }
 
   /** 返回调用方按源码顺序排列的出边。 */

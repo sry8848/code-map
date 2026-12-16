@@ -5,12 +5,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { computeBlockDigest } from "../dist/graph/block-source.js";
 import { DatabaseSync } from "node:sqlite";
-import { MethodGraphStore, resolveDefaultDbPath } from "../dist/storage/sqlite-store.js";
+import { BlockGraphStore, resolveDefaultDbPath } from "../dist/storage/sqlite-store.js";
 
 test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full rebuilds, and rolls back on failure", () => {
   const projectDir = mkdtempSync(join(tmpdir(), "codemap-step2-"));
   const dbPath = resolveDefaultDbPath(projectDir);
-  const store = new MethodGraphStore(dbPath);
+  const store = new BlockGraphStore(dbPath);
 
   try {
     const gitignorePath = join(projectDir, ".code-map", ".gitignore");
@@ -99,7 +99,7 @@ test("Step 2 unit: creates .code-map/.gitignore, preserves AI cache across full 
 });
 
 test("顶层片段独立平移时复用解释，源码、调用目标或块身份变化时不复用", (t) => {
-  const store = new MethodGraphStore(":memory:");
+  const store = new BlockGraphStore(":memory:");
   t.after(() => store.close());
   const blockId = "app.ts";
   const sources = ["init();", "start();"];
@@ -154,7 +154,7 @@ test("新库使用独立路径，指定旧库时保留原表和内容", (t) => {
   old.exec("CREATE TABLE methods (name TEXT); INSERT INTO methods VALUES ('run');");
   old.close();
   const before = readFileSync(path);
-  assert.throws(() => new MethodGraphStore(path), /Legacy/);
+  assert.throws(() => new BlockGraphStore(path), /Legacy/);
   assert.deepEqual(readFileSync(path), before);
 });
 
@@ -178,7 +178,7 @@ test("Drizzle 直接读写原有 blocks.sqlite，保留布尔值和分段 JSON",
   original.close();
 
   // 2. 验证旧解释可以直接读取，更新后仍使用同一份 JSON 格式。
-  const store = new MethodGraphStore(path);
+  const store = new BlockGraphStore(path);
   try {
     const block = store.getBlockById("query");
     assert.equal(block.hasBody, false);

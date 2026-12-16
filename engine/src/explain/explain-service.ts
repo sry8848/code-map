@@ -1,9 +1,10 @@
-import { MethodGraphQueryService, type MethodSourceSlice } from "../graph/query-service.js";
-import type { MethodGraphStore } from "../storage/sqlite-store.js";
+import type { BlockNode, CallEdge } from "../contracts/block-graph.js";
+import { containsStepLines, readFreshBlockSources } from "../graph/block-source.js";
+import type { BlockGraphStore } from "../storage/sqlite-store.js";
 
 export const MAX_IO_FIELD_DEPTH = 3;
 export const VALID_STEP_TONES = ["normal", "condition", "loop", "finally", "error"] as const;
-export const VALID_CALL_KINDS = ["certain", "conditional", "bridge"] as const;
+export const VALID_CALL_KINDS = ["certain", "conditional"] as const;
 
 export type StepTone = (typeof VALID_STEP_TONES)[number];
 export type CallKind = (typeof VALID_CALL_KINDS)[number];
@@ -30,8 +31,8 @@ export interface StepCallBinding {
   label: string;
 }
 
-export interface MethodExplanationStep {
-  /** 可选的文件绝对行号，从 1 开始，首尾行均包含。 */
+export interface BlockExplanationStep {
+  /** 从 1 开始的文件绝对行号，首尾均包含。旧缓存可能缺少位置。 */
   startLine?: number;
   endLine?: number;
   text: string;
@@ -39,38 +40,11 @@ export interface MethodExplanationStep {
   calls?: StepCallBinding[];
 }
 
-export interface MethodExplanation {
+export interface BlockExplanation {
   meaning: string;
-  input: IoSection;
-  output: IoSection;
-  steps: MethodExplanationStep[];
-}
-
-export interface PrepareOptions {
-  /** 为 true 时忽略已有缓存，强制将所有传入方法放入 pending 重刷 */
-  force?: boolean;
-}
-
-export interface PrepareResult {
-  cached: Array<{ blockId: string; name: string; digest: string; explanation: MethodExplanation }>;
-  pending: Array<{
-    blockId: string;
-    name: string;
-    filePath: string;
-    signature?: string;
-    hasBody?: boolean;
-    digest: string;
-    startLine: number;
-    endLine: number;
-    numberedSource: string;
-    calls: MethodSourceSlice["calls"];
-  }>;
-}
-
-export interface SaveExplanationItem {
-  method: string;
-  digest?: string;
-  explanation: unknown;
+  input?: IoSection;
+  output?: IoSection;
+  steps: BlockExplanationStep[];
 }
 
 export interface SaveResult {
@@ -78,156 +52,110 @@ export interface SaveResult {
     index: number;
     blockId: string;
     digest: string;
-    /** 静态底图存在但本次 steps 未绑定的调用序号，仅供提醒不阻断落库 */
+    /** 静态图存在但解释未绑定的调用编号。 */
     unreferencedEdgeIndexes: number[];
   }>;
-  failed: Array<{ index: number; method: string; blockId?: string; errors: string[] }>;
+  failed: Array<{ index: number; blockId?: string; errors: string[] }>;
 }
 
-/**
- * 面向宿主 Agent 与外部调度器的单方法加工服务（差量领题 prepare + 校验入库 save）。
- */
 export class ExplainService {
-  private readonly queryService: MethodGraphQueryService;
-
   constructor(
-    private readonly store: MethodGraphStore,
-    projectRoot: string,
-  ) {
-    this.queryService = new MethodGraphQueryService(store, projectRoot);
-  }
+    private readonly store: BlockGraphStore,
+    private readonly projectRoot: string,
+  ) {}
 
-  /**
-   * 批量差量领题：拦截磁盘过期方法，已缓存的直接返回原版 explanation，未缓存的打包返回带行号源码与调用点。
-   */
-  prepare(selectors: readonly string[], options: PrepareOptions = {}): PrepareResult {
-    // 1. 解析选择器并按 blockId 去重保序。
-    const uniqueMethodIds: string[] = [];
-    const seen = new Set<string>();
-    for (const sel of selectors) {
-      const { blockId } = this.queryService.resolveMethod(sel);
-      if (!seen.has(blockId)) {
-        seen.add(blockId);
-        uniqueMethodIds.push(blockId);
+  /** 逐项验证 AI 的解释和指纹，保存成功项并报告各项结果。 */
+  save(items: readonly unknown[]): SaveResult {
+    const saved: SaveResult["saved"] = [];
+    const failed: SaveResult["failed"] = [];
+    const savedIds = new Set<string>();
+
+    for (const [index, item] of items.entries()) {
+      // 1. 用提交的完整 ID 查找块，并拒绝本批次已经成功写入的 ID。
+      if (!isObject(item) || !isNonEmptyString(item.blockId)) {
+        failed.push({ index, errors: ["blockId: must be a non-empty string"] });
+        continue;
       }
-    }
-
-    // 2. 批量切取源码并拦截磁盘已修改但未 rebuild 的过期方法。
-    const slices = this.queryService.getMethodSources(uniqueMethodIds);
-    const staleSlices = slices.filter((s) => s.stale);
-    if (staleSlices.length > 0) {
-      const details = staleSlices
-        .map((s) => `  - ${s.method.blockId} (${s.method.filePath}:${s.startLine})`)
-        .join("\n");
-      throw new Error(
-        `Stale methods detected (source changed on disk; run "rebuild" first):\n${details}`,
-      );
-    }
-
-    // 3. 按缓存命中情况分流：已缓存直接原样返回，未缓存或强制刷新进入 pending。
-    const cached: PrepareResult["cached"] = [];
-    const pending: PrepareResult["pending"] = [];
-    for (const slice of slices) {
-      const { method } = slice;
-      if (!options.force && slice.cached) {
-        // 数据库中的解释在 save 入口已做过完整校验，此处直接解析不重复校验。
-        const explanation = this.store.getExplanation(method)!;
-        cached.push({ blockId: method.blockId, name: method.name, digest: method.digest, explanation });
+      const { blockId } = item;
+      const block = this.store.getBlockById(blockId);
+      if (!block || savedIds.has(blockId)) {
+        const error = block ? "duplicate blockId in this batch" : "block not found for this ID";
+        failed.push({ index, blockId, errors: [`blockId: ${error}`] });
         continue;
       }
 
-      pending.push({
-        blockId: method.blockId,
-        name: method.name,
-        filePath: method.filePath,
-        signature: method.signature,
-        hasBody: method.hasBody,
-        digest: method.digest,
-        startLine: slice.startLine,
-        endLine: slice.endLine,
-        numberedSource: slice.numberedSource!,
-        calls: slice.calls,
+      // 2. 核对库中指纹和磁盘上的源码，校验解释和关联的调用编号。
+      const edges = this.store.getOutgoingCalls(blockId);
+      const { errors, referencedEdgeIndexes } = validateBlockExplanation(item.explanation, block, edges);
+      if (item.digest !== block.digest) errors.push(`digest: must match the current block digest "${block.digest}"`);
+      if (readFreshBlockSources(this.projectRoot, block, edges) === null) {
+        errors.push(`Source file "${block.filePath}" is stale on disk. Run "index" first.`);
+      }
+      if (errors.length > 0) {
+        failed.push({ index, blockId, errors });
+        continue;
+      }
+
+      // 3. 只写入解释字段，并列出没有绑定到步骤的静态调用。
+      const { meaning, input, output, steps } = item.explanation as BlockExplanation;
+      try {
+        this.store.saveExplanation(block, {
+          meaning,
+          ...(block.kind === "method" ? { input: pickIo(input!), output: pickIo(output!) } : {}),
+          steps: steps.map(({ text, tone, startLine, endLine, calls }) => ({
+            text, tone, startLine, endLine,
+            calls: calls?.map(({ edgeIndex, kind, tag, label }) => ({ edgeIndex, kind, tag, label })),
+          })),
+        });
+      } catch (error) {
+        failed.push({ index, blockId, errors: [error instanceof Error ? error.message : String(error)] });
+        continue;
+      }
+      savedIds.add(blockId);
+      saved.push({
+        index, blockId, digest: block.digest,
+        unreferencedEdgeIndexes: edges.map((edge) => edge.edgeIndex).filter((idx) => !referencedEdgeIndexes.has(idx)),
       });
     }
-
-    return { cached, pending };
-  }
-
-  /**
-   * 批量校验并保存单方法解释：逐条独立处理，合法项立即持久化，失败项汇总精确字段错误路径。
-   */
-  save(items: readonly SaveExplanationItem[]): SaveResult {
-    const saved: SaveResult["saved"] = [];
-    const failed: SaveResult["failed"] = [];
-
-    // 1. 逐条解析方法、核对新鲜度与指纹、校验解释结构，按结果分别落库或记入失败清单。
-    items.forEach((item, index) => {
-      let slice: MethodSourceSlice;
-      try {
-        [slice] = this.queryService.getMethodSources([item.method]);
-      } catch (err) {
-        failed.push({ index, method: item.method, errors: [err instanceof Error ? err.message : String(err)] });
-        return;
-      }
-
-      const { method } = slice;
-      const errors: string[] = [];
-      if (slice.stale) {
-        errors.push(`method: source file "${method.filePath}" is stale on disk; run "rebuild" first`);
-      }
-      if (item.digest !== undefined && item.digest !== method.digest) {
-        errors.push(`digest: mismatch (expected "${method.digest}", got "${item.digest}")`);
-      }
-
-      const validation = validateMethodExplanation(item.explanation, slice.calls.length);
-      errors.push(...validation.errors);
-      if (errors.length > 0) {
-        failed.push({ index, method: item.method, blockId: method.blockId, errors });
-        return;
-      }
-
-      try {
-        this.store.saveExplanation(method, item.explanation as MethodExplanation);
-      } catch (err) {
-        if (!(err instanceof RangeError)) throw err;
-        failed.push({ index, method: item.method, blockId: method.blockId, errors: [err.message] });
-        return;
-      }
-      const referenced = new Set(validation.referencedEdgeIndexes);
-      saved.push({
-        index,
-        blockId: method.blockId,
-        digest: method.digest,
-        unreferencedEdgeIndexes: slice.calls.map((c) => c.edgeIndex).filter((idx) => !referenced.has(idx)),
-      });
-    });
 
     return { saved, failed };
   }
 }
 
+/** 提取输入输出的解释字段，过滤 AI 可能附带的其他信息。 */
+function pickIo({ summary, items }: IoSection): IoSection {
+  const field = ({ name, type, desc, fields }: IoField): IoField => ({
+    name, type, desc, fields: fields?.map(field),
+  });
+  return { summary, items: items?.map(field) };
+}
+
 /**
- * 入口一次性校验 AI 提交的单方法解释，收集全部精确字段路径错误与已引用的调用序号。
+ * 入口一次性校验 AI 提交的内部块解释，收集全部精确字段路径错误与已引用的调用序号。
  */
-export function validateMethodExplanation(
+export function validateBlockExplanation(
   raw: unknown,
-  callEdgeCount: number,
-): { errors: string[]; referencedEdgeIndexes: number[] } {
+  block: BlockNode,
+  edges: CallEdge[],
+): { errors: string[]; referencedEdgeIndexes: Set<number> } {
   const errors: string[] = [];
-  const referencedEdgeIndexes: number[] = [];
+  const referencedEdgeIndexes = new Set<number>();
   if (!isObject(raw)) return { errors: ["explanation: must be a JSON object"], referencedEdgeIndexes };
 
   // 1. 校验职责描述与对称输入/输出结构。
   if (!isNonEmptyString(raw.meaning)) errors.push("meaning: must be a non-empty string");
-  validateIoSection(raw.input, "input", errors);
-  validateIoSection(raw.output, "output", errors);
+  if (block.kind === "method") {
+    validateIoSection(raw.input, "input", errors);
+    validateIoSection(raw.output, "output", errors);
+  }
 
-  // 2. 校验业务步骤及调用点绑定（不越界、同方法内不重复绑定）。
+  // 2. 校验业务步骤及调用点绑定（位置落在源码片段内、同一块内不重复绑定）。
   if (!Array.isArray(raw.steps) || raw.steps.length === 0) {
     errors.push("steps: must be a non-empty array");
     return { errors, referencedEdgeIndexes };
   }
 
+  const edgeIndexes = new Set(edges.map(({ edgeIndex }) => edgeIndex));
   const seenEdgeToStep = new Map<number, number>();
   raw.steps.forEach((step, stepIdx) => {
     const stepPath = `steps[${stepIdx}]`;
@@ -239,8 +167,15 @@ export function validateMethodExplanation(
     if (typeof step.tone !== "string" || !STEP_TONES.has(step.tone)) {
       errors.push(`${stepPath}.tone: must be one of ${VALID_STEP_TONES.join(" | ")}, got ${JSON.stringify(step.tone)}`);
     }
+    const { startLine, endLine } = step;
+    if (typeof startLine !== "number" || !Number.isInteger(startLine) ||
+        typeof endLine !== "number" || !Number.isInteger(endLine)) {
+      errors.push(`${stepPath}: startLine and endLine must both be integers`);
+    } else if (!block.ranges.some((range) => containsStepLines(range, startLine, endLine))) {
+      errors.push(`${stepPath}: lines ${startLine}-${endLine} must be within one source range`);
+    }
     if (step.calls !== undefined) {
-      validateStepCalls(step.calls, stepPath, stepIdx, callEdgeCount, seenEdgeToStep, referencedEdgeIndexes, errors);
+      validateStepCalls(step.calls, stepPath, stepIdx, edgeIndexes, seenEdgeToStep, referencedEdgeIndexes, errors);
     }
   });
 
@@ -292,9 +227,9 @@ function validateStepCalls(
   calls: unknown,
   stepPath: string,
   stepIdx: number,
-  callEdgeCount: number,
+  edgeIndexes: ReadonlySet<number>,
   seenEdgeToStep: Map<number, number>,
-  referencedEdgeIndexes: number[],
+  referencedEdgeIndexes: Set<number>,
   errors: string[],
 ): void {
   if (!Array.isArray(calls)) {
@@ -310,16 +245,13 @@ function validateStepCalls(
     const idx = call.edgeIndex;
     if (typeof idx !== "number" || !Number.isInteger(idx)) {
       errors.push(`${callPath}.edgeIndex: must be an integer, got ${JSON.stringify(idx)}`);
-    } else if (callEdgeCount === 0 || idx < 0 || idx >= callEdgeCount) {
-      const hint = callEdgeCount === 0
-        ? "method has 0 call edges"
-        : `out of range [0, ${callEdgeCount - 1}] (method has ${callEdgeCount} call edges)`;
-      errors.push(`${callPath}.edgeIndex: ${idx} ${hint}`);
+    } else if (!edgeIndexes.has(idx)) {
+      errors.push(`${callPath}.edgeIndex: no static call with index ${idx}`);
     } else if (seenEdgeToStep.has(idx)) {
       errors.push(`${callPath}.edgeIndex: duplicate edgeIndex ${idx} (already bound in steps[${seenEdgeToStep.get(idx)}])`);
     } else {
       seenEdgeToStep.set(idx, stepIdx);
-      referencedEdgeIndexes.push(idx);
+      referencedEdgeIndexes.add(idx);
     }
 
     if (typeof call.kind !== "string" || !CALL_KINDS.has(call.kind)) {

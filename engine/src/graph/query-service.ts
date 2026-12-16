@@ -1,219 +1,133 @@
-import { computeBlockDigest, readBlockSources } from "./block-source.js";
 import type { CallEdge, ImplEdge } from "../contracts/block-graph.js";
-import type { MethodGraphStore, StoredBlock } from "../storage/sqlite-store.js";
+import { readFreshBlockSources } from "./block-source.js";
+import type { BlockGraphStore, StoredBlock } from "../storage/sqlite-store.js";
+
+export type GraphDirection = "up" | "down" | "both";
+export type NodeView = "summary" | "full" | "cache";
 
 export interface SubgraphView {
   rootBlockId: string;
-  /** root 方法的直接上游调用者（1-based 文件行号） */
-  callers: Array<{
-    callerBlockId: string;
-    callerName: string;
-    callerFilePath: string;
-    line: number;
-  }>;
-  /** root 自身及向下 depth 层可达的全部项目方法（含接口声明与具体实现方法） */
   blocks: StoredBlock[];
-  /** 可达子图内的全部调用边 */
+  fileContext: StoredBlock[];
+  /** line 为 1-based 文件行号，片段和列沿用索引的 0-based 坐标。 */
   callEdges: CallEdge[];
-  /** 可达子图内的全部项目接口实现边 */
   implEdges: ImplEdge[];
 }
 
-export interface MethodSourceSlice {
-  method: StoredBlock;
-  cached: boolean;
-  /** 若磁盘当前文件内容与库中记录的 digest 不一致（或文件缺失/行号越界），为 true */
-  stale: boolean;
-  startLine: number;
-  endLine: number;
-  /** 1-based 带真实文件行号的方法源码；磁盘文件不可读或越界时为 null */
-  numberedSource: string | null;
-  /** 该方法内部按出现顺序排列的项目内调用清单 */
-  calls: Array<{
-    edgeIndex: number;
-    line: number;
-    rangeIndex: number;
-    relLine: number;
-    calleeBlockId: string;
-    calleeSignature: string;
-  }>;
+/** 按完整块 ID 查询，缺失时提示调用方先搜索或更新索引。 */
+export function requireBlock(store: BlockGraphStore, blockId: string): StoredBlock {
+  const block = store.getBlockById(blockId);
+  if (!block) throw new Error(`Block not found for ID "${blockId}". Use "search" to find the complete blockId.`);
+  return block;
 }
 
-/**
- * 面向宿主 AI Agent 的最小图查询服务（字典定位 + 上下游子图 + 带新鲜度校验的源码切片）。
- */
-export class MethodGraphQueryService {
+export class BlockGraphQueryService {
   constructor(
-    private readonly store: MethodGraphStore,
+    private readonly store: BlockGraphStore,
     private readonly projectRoot: string,
   ) {}
 
-  /**
-   * 将完整 SCIP blockId 或简写（如 `CmsPortalController#mobileHome`、`pkg.Class.method`）解析为唯一 StoredBlock。
-   * 未找到或存在同名/重载歧义时直接抛错列出候选，绝不盲猜。
-   */
-  resolveMethod(selector: string): StoredBlock {
-    const trimmed = selector.trim();
-    const exact = this.store.getBlockById(trimmed);
-    if (exact) return exact;
-
-    // 统一将点分隔转为 SCIP 描述符路径：net.a.Foo#bar 或 Foo.bar -> .../Foo#bar
-    let normalized = trimmed;
-    if (!normalized.includes("#")) {
-      const lastDot = normalized.lastIndexOf(".");
-      if (lastDot !== -1) {
-        normalized = `${normalized.slice(0, lastDot)}#${normalized.slice(lastDot + 1)}`;
-      }
-    }
-    const [typePart, methodPart] = normalized.includes("#")
-      ? normalized.split("#", 2)
-      : ["", normalized];
-    const descriptorPrefix = typePart
-      ? `${typePart.replaceAll(".", "/")}#${methodPart}`
-      : `#${methodPart}`;
-
-    const candidates = this.store
-      .findMethodsByDescriptorPrefix(descriptorPrefix)
-      .filter((m) => {
-        const prefix = m.blockId.slice(0, m.blockId.lastIndexOf("("));
-        return (
-          prefix.endsWith(`/${descriptorPrefix}`) ||
-          prefix.endsWith(` ${descriptorPrefix}`) ||
-          (!typePart && prefix.endsWith(`#${methodPart}`))
-        );
-      });
-
-    if (candidates.length === 1) return candidates[0];
-    if (candidates.length === 0) {
-      throw new Error(`Method not found for selector "${selector}"`);
-    }
-    const candidateLines = candidates
-      .map((c) => `  - ${c.blockId} (${c.filePath}:${c.ranges[0].startLine + 1})`)
-      .join("\n");
-    throw new Error(
-      `Ambiguous method selector "${selector}" matched ${candidates.length} methods:\n${candidateLines}`,
-    );
+  /** 按关键词返回块概要，并附上命中方法所在文件的顶层块。 */
+  search(keyword: string, limit: number = 30) {
+    const blocks = this.store.findBlocks(keyword, limit);
+    return { blocks, fileContext: this.getFileContext(blocks) };
   }
 
-  /** 1. 按方法名、类名、路径或注解片段查找候选方法（字典定位）。 */
-  findMethods(keyword: string, limit: number = 30): StoredBlock[] {
-    return this.store.findMethods(keyword, limit);
-  }
+  /** 按去重后的完整 ID 返回请求的视图与同文件顶层块概要。 */
+  getNodes(blockIds: readonly string[], view: NodeView = "summary") {
+    // 1. 按输入顺序定位每个块，只查询一次重复 ID。
+    const blocks = [...new Set(blockIds)].map((blockId) => requireBlock(this.store, blockId));
+    const fileContext = this.getFileContext(blocks);
+    if (view === "summary") return { blocks, fileContext };
 
-  /**
-   * 2. 查询指定方法的直接上游 callers，以及向下 depth 层可达的项目内方法子图。
-   *    调用项目内接口方法时，其对应的实现类方法在同一跳一并穿透纳入。
-   */
-  getSubgraph(selector: string, depth: number = 1): SubgraphView {
-    if (!Number.isInteger(depth) || depth < 1) {
-      throw new Error(`depth must be a positive integer, got ${depth}`);
-    }
-    const root = this.resolveMethod(selector);
-
-    // 直接上游调用者
-    const incoming = this.store.getIncomingCalls(root.blockId);
-    const callers = incoming.map((edge) => {
-      const callerNode = this.store.getBlockById(edge.callerBlockId);
-      return {
-        callerBlockId: edge.callerBlockId,
-        callerName: callerNode?.name ?? edge.callerBlockId,
-        callerFilePath: callerNode?.filePath ?? "",
-        line: edge.line + 1,
-      };
-    });
-
-    const nodeMap = new Map<string, StoredBlock>([[root.blockId, root]]);
-    const minHopByMethod = new Map<string, number>([[root.blockId, 0]]);
-    const collectedCallEdges = new Map<string, CallEdge>();
-    const collectedImplEdges = new Map<string, ImplEdge>();
-    const queue: Array<{ blockId: string; hop: number }> = [
-      { blockId: root.blockId, hop: 0 },
-    ];
-
-    const enqueue = (targetId: string, nextHop: number): void => {
-      const targetNode = nodeMap.get(targetId) ?? this.store.getBlockById(targetId);
-      if (!targetNode) return;
-      nodeMap.set(targetId, targetNode);
-
-      const prevHop = minHopByMethod.get(targetId);
-      if (prevHop === undefined || nextHop < prevHop) {
-        minHopByMethod.set(targetId, nextHop);
-        queue.push({ blockId: targetId, hop: nextHop });
-      }
-    };
-
-    while (queue.length > 0) {
-      const { blockId, hop } = queue.shift()!;
-
-      // 若当前节点是项目接口/基方法，其实现方法作为同一逻辑层一并穿透
-      for (const impl of this.store.getImplementationsOfBase(blockId)) {
-        collectedImplEdges.set(`${impl.baseMethodId}\0${impl.implMethodId}`, impl);
-        enqueue(impl.implMethodId, hop);
-      }
-
-      if (hop >= depth) continue;
-
-      for (const call of this.store.getOutgoingCalls(blockId)) {
-        collectedCallEdges.set(`${call.callerBlockId}#${call.edgeIndex}`, call);
-        enqueue(call.calleeBlockId, hop + 1);
-      }
-    }
-
-
-    return {
-      rootBlockId: root.blockId,
-      callers,
-      blocks: [...nodeMap.values()],
-      callEdges: [...collectedCallEdges.values()],
-      implEdges: [...collectedImplEdges.values()],
-    };
-  }
-
-  /**
-   * 3. 批量切取指定方法的 1-based 带行号源码与内部调用列表，并现场复核 digest 是否过期。
-   */
-  getMethodSources(selectors: readonly string[]): MethodSourceSlice[] {
-    const methods = selectors.map((sel) => this.resolveMethod(sel));
-
-    return methods.map((method) => {
-      const rawEdges = this.store.getOutgoingCalls(method.blockId);
-      const calls = rawEdges.map((edge) => {
-        const callee = this.store.getBlockById(edge.calleeBlockId);
-        return {
-          edgeIndex: edge.edgeIndex,
-          line: edge.line + 1,
-          rangeIndex: edge.rangeIndex,
-          relLine: edge.relLine,
-          calleeBlockId: edge.calleeBlockId,
-          calleeSignature: callee?.signature ?? edge.calleeBlockId,
-        };
-      });
-
-      let numberedSource: string | null = null;
-      let stale = false;
-      try {
-        // 1. 分段核对源码，跳过片段之间的其他方法。
-        const sources = readBlockSources(this.projectRoot, method.filePath, method.ranges);
-        stale = computeBlockDigest(method.blockId, sources, rawEdges) !== method.digest;
-
-        // 2. 现有 source 命令按每个片段真实的起始行编号。
-        numberedSource = sources.map((source, index) => {
-          const firstLine = method.ranges[index].startLine + 1;
-          return source.split(/\r?\n/).map((line, i) => `${firstLine + i}: ${line}`).join("\n");
-        }).join("\n");
-      } catch {
-        stale = true;
-      }
+    // 2. 读取真实源码核对指纹，再附上该视图需要的字段。
+    const nodes = blocks.map((block) => {
+      const { blockId, digest, cached } = block;
+      const rawCalls = this.store.getOutgoingCalls(blockId);
+      const stale = readFreshBlockSources(this.projectRoot, block, rawCalls) === null;
+      const explanation = cached ? this.store.getExplanation(block) : null;
+      if (view === "cache") return { blockId, digest, cached, stale, explanation };
 
       return {
-        method,
-        cached: method.cached,
+        ...block,
         stale,
-        startLine: method.ranges[0].startLine + 1,
-        endLine: method.ranges.at(-1)!.endLine + 1,
-        numberedSource,
-        calls,
+        explanation,
+        calls: rawCalls.map((edge) => ({ ...edge, line: edge.line + 1 })),
+        implementations: this.store.getImplementationsOfBase(blockId),
+        bases: this.store.getBasesOfImplementation(blockId),
       };
     });
+    return { blocks: nodes, fileContext };
+  }
+
+  /** 分别从根向上或向下遍历，返回合并后的块、调用点和实现关系。 */
+  getSubgraph(rootBlockId: string, direction: GraphDirection = "both", depth: number = 1): SubgraphView {
+    const root = requireBlock(this.store, rootBlockId);
+    const nodes = new Map([[rootBlockId, root]]);
+    const callEdges = new Map<string, CallEdge>();
+    const implEdges = new Map<string, ImplEdge>();
+
+    // 1. 两个方向从同一根开始遍历，共用结果，各自记录访问范围。
+    // 从根向上再转向下会把上游调用者的其他业务分支也算进来。
+    const directions = direction === "both" ? (["up", "down"] as const) : [direction];
+    for (const current of directions) {
+      this.collectSubgraph(rootBlockId, current, depth, nodes, callEdges, implEdges);
+    }
+
+    // 2. 独立附带同文件顶层代码，与图遍历的结果分别返回。
+    const blocks = [...nodes.values()];
+    return {
+      rootBlockId,
+      blocks,
+      fileContext: this.getFileContext(blocks),
+      callEdges: [...callEdges.values()],
+      implEdges: [...implEdges.values()],
+    };
+  }
+
+  /** 逐层遍历一个方向，把调用点、实现关系和对应块追加到结果集合。 */
+  private collectSubgraph(
+    rootBlockId: string,
+    direction: Exclude<GraphDirection, "both">,
+    depth: number,
+    nodes: Map<string, StoredBlock>,
+    callEdges: Map<string, CallEdge>,
+    implEdges: Map<string, ImplEdge>,
+  ): void {
+    const up = direction === "up";
+    const visited = new Set<string>();
+    let layer = new Set([rootBlockId]);
+    for (let hop = 0; layer.size > 0 && hop <= depth; hop++) {
+      // 1. 实现关系留在当前层，调用放进下一层。
+      const next = new Set<string>();
+      for (const blockId of layer) {
+        if (visited.has(blockId)) continue;
+        visited.add(blockId);
+        if (!nodes.has(blockId)) nodes.set(blockId, requireBlock(this.store, blockId));
+
+        const implementations = up
+          ? this.store.getBasesOfImplementation(blockId)
+          : this.store.getImplementationsOfBase(blockId);
+        for (const edge of implementations) {
+          implEdges.set(JSON.stringify([edge.baseMethodId, edge.implMethodId]), edge);
+          layer.add(up ? edge.baseMethodId : edge.implMethodId);
+        }
+
+        // 2. 保留同一目标上的各个调用点，回到已访问块的边也保留。
+        if (hop === depth) continue;
+        const calls = up ? this.store.getIncomingCalls(blockId) : this.store.getOutgoingCalls(blockId);
+        for (const edge of calls) {
+          callEdges.set(JSON.stringify([edge.callerBlockId, edge.edgeIndex]), { ...edge, line: edge.line + 1 });
+          next.add(up ? edge.callerBlockId : edge.calleeBlockId);
+        }
+      }
+      layer = next;
+    }
+  }
+
+  /** 按方法所在文件读取顶层块概要，同一文件只读取一次。 */
+  private getFileContext(blocks: StoredBlock[]): StoredBlock[] {
+    const paths = new Set(blocks.filter((block) => block.kind === "method").map((block) => block.filePath));
+    return [...paths].flatMap((path) => this.store.getCodeBlocksInFile(path));
   }
 }

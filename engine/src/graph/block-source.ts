@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { CallEdge, SourceRange } from "../contracts/block-graph.js";
+import type { BlockNode, CallEdge, SourceRange } from "../contracts/block-graph.js";
 
 export interface SourceFileBuffer {
   text: string;
@@ -61,4 +61,23 @@ export function computeBlockDigest(blockId: string, sources: string[], calls: Ca
   });
   // 2. 对完整内容计算 SHA-256。
   return createHash("sha256").update(payload).digest("hex");
+}
+
+/** 按块的源码段和对应调用核对指纹，新鲜时返回所有原始片段。 */
+export function readFreshBlockSources(projectRoot: string, block: BlockNode, calls: CallEdge[]): string[] | null {
+  let sources: string[];
+  try {
+    sources = readBlockSources(projectRoot, block.filePath, block.ranges);
+  } catch {
+    // 文件删除或旧范围超出当前文件时，需要先重建索引。
+    return null;
+  }
+  return computeBlockDigest(block.blockId, sources, calls) === block.digest ? sources : null;
+}
+
+/** 判断步骤的首尾文件行号是否都落在同一源码段内。 */
+export function containsStepLines(range: SourceRange, startLine: number, endLine: number): boolean {
+  // 左闭右开范围结束在第 0 列时，该行没有属于此段的代码。
+  return startLine > range.startLine && startLine <= endLine &&
+    endLine <= range.endLine + (range.endCol === 0 ? 0 : 1);
 }

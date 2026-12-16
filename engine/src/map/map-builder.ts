@@ -1,44 +1,49 @@
 import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BlockNode } from "../contracts/block-graph.js";
-import type { CallKind, IoSection, MethodExplanation, StepTone } from "../explain/explain-service.js";
-import { MethodGraphQueryService } from "../graph/query-service.js";
-import type { MethodGraphStore } from "../storage/sqlite-store.js";
+import type { BlockNode, CallEdge, SourceRange } from "../contracts/block-graph.js";
+import { validateBlockExplanation, type BlockExplanation, type CallKind, type IoSection, type StepTone } from "../explain/explain-service.js";
+import { readFreshBlockSources } from "../graph/block-source.js";
+import type { BlockGraphStore } from "../storage/sqlite-store.js";
 
-export interface MapSpecMethod {
-  method: string;
+interface BuildSelection {
+  blockId: string;
   entry?: boolean;
+  defaultExpanded?: boolean;
 }
 
-export interface MapBridge {
-  sourceMethod: string;
-  /** 对应源方法解释的步骤序号，从 1 开始。 */
+interface BuildBridge {
+  sourceBlockId: string;
+  /** 源块解释中的步骤序号，从 1 开始。 */
   sourceStepIndex: number;
-  targetMethod: string;
-  tag?: string;
+  targetBlockId: string;
   label: string;
+  tag?: string;
 }
 
-export interface MapCallOverride {
-  sourceMethod: string;
+interface BuildCallOverride {
+  sourceBlockId: string;
   edgeIndex: number;
-  /** 显式指定目标方法。空数组表示截断该调用。 */
-  targetMethods: string[];
+  /** 显式指定地图里的目标块，空数组表示截断该调用。 */
+  targetBlockIds: string[];
 }
 
-export interface MapSpec {
+export interface BuildInput {
   title: string;
-  subtitle?: string;
-  methods: MapSpecMethod[];
-  bridges?: MapBridge[];
-  callOverrides?: MapCallOverride[];
+  description?: string;
+  blocks: BuildSelection[];
+  bridges?: BuildBridge[];
+  callOverrides?: BuildCallOverride[];
   directoryDescriptions?: Record<string, string>;
   fileDescriptions?: Record<string, string>;
 }
 
+type CallTarget =
+  | { kind: "block"; blockId: string }
+  | { kind: "interface"; blockId: string; name: string; signature?: string; implementationBlockIds: string[] };
+
 export interface MapData {
-  meta: { title: string; subtitle?: string };
+  meta: { title: string; description?: string };
   directories: Array<{
     id: string;
     name: string;
@@ -53,36 +58,54 @@ export interface MapData {
     path: string;
     description?: string;
   }>;
-  methods: Array<{
-    id: string;
+  blocks: Array<{
+    blockId: string;
+    kind: BlockNode["kind"];
     fileId: string;
     name: string;
-    signature: string;
+    signature?: string;
     meaning: string;
-    input: IoSection;
-    output: IoSection;
-    source: { path: string; startLine: number; endLine: number };
+    input?: IoSection;
+    output?: IoSection;
+    source: { path: string; segments: Array<{ range: SourceRange; text: string }> };
+    entry: boolean;
     defaultExpanded: boolean;
-    steps: Array<{ id: string; text: string; tone: StepTone }>;
+    steps: Array<{ id: string; text: string; tone: StepTone; startLine: number; endLine: number }>;
   }>;
   calls: Array<{
     id: string;
-    sourceMethodId: string;
+    sourceBlockId: string;
     sourceStepId: string;
-    targetMethodId: string;
-    kind: CallKind;
+    target: CallTarget;
+    kind: CallKind | "bridge";
     tag?: string;
     label: string;
+    /** 静态调用原始位置，line 为 1-based 文件行号。 */
+    callSite?: Omit<CallEdge, "callerBlockId">;
+  }>;
+  warnings: Array<{
+    code: "unbound-call";
+    sourceBlockId: string;
+    edgeIndex: number;
+    calleeBlockId: string;
+    line: number;
   }>;
 }
 
-interface SelectedMethod {
-  method: BlockNode;
-  entry: boolean;
+interface BuildIssue {
+  blockId: string;
+  filePath?: string;
+  code: "unknown-block" | "missing-explanation" | "stale-source" | "invalid-explanation";
+  details?: string[];
 }
 
-interface ExplainedMethod extends SelectedMethod {
-  explanation: MethodExplanation;
+interface ExplainedBlock {
+  block: BlockNode;
+  entry: boolean;
+  defaultExpanded: boolean;
+  explanation: BlockExplanation;
+  sources: string[];
+  edges: CallEdge[];
 }
 
 interface DirectoryNode {
@@ -92,85 +115,112 @@ interface DirectoryNode {
   children: Map<string, DirectoryNode>;
 }
 
-/** 根据配方从 SQLite 读取静态事实和已保存的解释，返回前端地图数据。 */
-export function buildMapData(store: MethodGraphStore, projectRoot: string, spec: MapSpec): MapData {
-  // 1. 校验配方并解析入选方法。
-  const query = new MethodGraphQueryService(store, projectRoot);
-  const selected = resolveSelection(query, spec);
+/** 用静态图、缓存和本图选择生成可落盘的地图，或一次返回需要修复的全部块。 */
+export function buildMapData(store: BlockGraphStore, projectRoot: string, spec: BuildInput): MapData | { errors: BuildIssue[] } {
+  // 1. 归并重复选择，并批量检查源码和缓存。
+  const selection = resolveSelection(spec);
+  const { included, errors } = readExplanations(store, projectRoot, selection);
+  if (errors.length) return { errors };
 
-  // 2. 按方法指纹读取已保存的解释。
-  const explained = readExplanations(store, selected);
-
-  // 3. 根据入选文件生成压缩后的目录树。
+  // 2. 生成文件目录、卡片和步骤，再根据静态边及本图的特别关系组装连线。
+  const selected = [...included.values()];
   const { directories, files } = buildDirectories(selected, spec);
-
-  // 4. 将方法与缓存里的解释拼成方法卡片数据。
-  const methods = buildMethods(explained);
-
-  // 5. 将解释绑定的调用和配方指定的跨岛触发拼成连线。
-  const calls = buildCalls(store, query, spec, explained);
-  const meta = { title: spec.title, ...(spec.subtitle === undefined ? {} : { subtitle: spec.subtitle }) };
-  return { meta, directories, files, methods, calls };
+  const blocks = selected.map(toMapBlock);
+  const { calls, warnings } = buildCalls(store, spec, included);
+  return { meta: { title: spec.title, description: spec.description }, directories, files, blocks, calls, warnings };
 }
 
-/** 校验标题和入口，按首次出现顺序返回去重后的方法。 */
-function resolveSelection(query: MethodGraphQueryService, spec: MapSpec): SelectedMethod[] {
-  // 1. 检查标题和方法列表。
-  if (typeof spec?.title !== "string" || !spec.title.trim()) {
-    throw new Error("MapSpec.title must be a non-empty string.");
+/** 校验地图输入并按首次出现顺序合并重复的块 ID。 */
+function resolveSelection(spec: BuildInput): BuildSelection[] {
+  // 1. 检查地图文字、选块列表和可选关系数组。
+  if (!nonEmpty(spec.title)) throw new Error("build.title must be a non-empty string.");
+  if (spec.description !== undefined && typeof spec.description !== "string") {
+    throw new Error("build.description must be a string.");
   }
-  if (!Array.isArray(spec.methods) || spec.methods.length === 0) {
-    throw new Error("MapSpec.methods must be a non-empty array.");
+  if (!Array.isArray(spec.blocks) || spec.blocks.length === 0) {
+    throw new Error("build.blocks must be a non-empty array.");
+  }
+  if ((spec.bridges !== undefined && !Array.isArray(spec.bridges)) ||
+      (spec.callOverrides !== undefined && !Array.isArray(spec.callOverrides))) {
+    throw new Error("build.bridges and build.callOverrides must be arrays when provided.");
   }
 
-  // 2. 将同一方法的多次选择合并，保留任一项的入口标记。
-  const selected = new Map<string, SelectedMethod>();
-  for (const [index, item] of spec.methods.entries()) {
-    if (typeof item?.method !== "string" || !item.method.trim()) {
-      throw new Error(`MapSpec.methods[${index}].method must be a non-empty string.`);
+  // 2. 保留每个选中块的一份配置，重复项任一标记为 true 即启用。
+  const selected = new Map<string, BuildSelection>();
+  for (const [index, selection] of spec.blocks.entries()) {
+    if (!nonEmpty(selection?.blockId)) throw new Error(`build.blocks[${index}].blockId must be a non-empty string.`);
+    const { blockId, entry, defaultExpanded } = selection;
+    if ((entry !== undefined && typeof entry !== "boolean") ||
+        (defaultExpanded !== undefined && typeof defaultExpanded !== "boolean")) {
+      throw new Error(`build.blocks[${index}].entry and .defaultExpanded must be booleans when provided.`);
     }
-    const method = query.resolveMethod(item.method);
-    const entry = item.entry === true || selected.get(method.blockId)?.entry === true;
-    selected.set(method.blockId, { method, entry });
+    const previous = selected.get(blockId);
+    const expanded = defaultExpanded ?? previous?.defaultExpanded;
+    selected.set(blockId, {
+      blockId,
+      entry: previous?.entry === true || entry === true,
+      defaultExpanded: previous?.defaultExpanded === true ? true : expanded,
+    });
   }
-  const methods = [...selected.values()];
-  if (!methods.some(({ entry }) => entry)) {
-    throw new Error("MapSpec.methods must specify at least one entry method (entry: true).");
-  }
-  return methods;
+  return [...selected.values()];
 }
 
-/** 读取入选方法的缓存解释，汇总需要补交解释的方法 ID。 */
-function readExplanations(store: MethodGraphStore, selected: SelectedMethod[]): ExplainedMethod[] {
-  const explained: ExplainedMethod[] = [];
-  const missing: string[] = [];
+/** 读取入选块，并汇总找不到、缺解释、磁盘过期及旧缓存不完整的块。 */
+function readExplanations(
+  store: BlockGraphStore,
+  projectRoot: string,
+  selected: BuildSelection[],
+): { included: Map<string, ExplainedBlock>; errors: BuildIssue[] } {
+  const included = new Map<string, ExplainedBlock>();
+  const errors: BuildIssue[] = [];
 
-  // 1. 按指纹读取缓存并记录缺失项。
-  for (const selection of selected) {
-    const { blockId } = selection.method;
-    const explanation = store.getExplanation(selection.method);
-    if (explanation === null) {
-      missing.push(blockId);
+  for (const { blockId, entry = false, defaultExpanded = entry } of selected) {
+    // 1. 按 ID 读取块及其解释，独立报告缓存缺失和磁盘源码变化。
+    const block = store.getBlockById(blockId);
+    if (!block) {
+      errors.push({ blockId, code: "unknown-block" });
       continue;
     }
-    // save 已校验过解释，拼装时直接使用缓存。
-    explained.push({ ...selection, explanation });
-  }
+    const { filePath } = block;
+    const edges = store.getOutgoingCalls(blockId);
+    const sources = readFreshBlockSources(projectRoot, block, edges);
+    const explanation = store.getExplanation(block);
+    if (!sources) errors.push({ blockId, filePath, code: "stale-source" });
+    if (!explanation) errors.push({ blockId, filePath, code: "missing-explanation" });
+    if (!sources || !explanation) continue;
 
-  // 2. 一次列全缺失项，便于批量 prepare 和 save。
-  if (missing.length > 0) {
-    throw new Error(`Missing cached explanations. Run "prepare" and "save" first:\n  - ${missing.join("\n  - ")}`);
+    // 2. 拦截早于当前合同写入的缓存，例如步骤没有行号。
+    const { errors: details } = validateBlockExplanation(explanation, block, edges);
+    if (details.length) {
+      errors.push({ blockId, filePath, code: "invalid-explanation", details });
+      continue;
+    }
+    included.set(blockId, { block, explanation, sources, edges, entry, defaultExpanded });
   }
-  return explained;
+  return { included, errors };
+}
+
+/** 构造包含完整源码片段、步骤位置和解释的块卡片。 */
+function toMapBlock({ block, sources, entry, defaultExpanded, explanation }: ExplainedBlock): MapData["blocks"][number] {
+  const { blockId, kind, filePath, name, signature, ranges } = block;
+  const { meaning, input, output, steps } = explanation;
+  return {
+    blockId, kind, fileId: `file:${filePath}`, name, signature, meaning, entry, defaultExpanded,
+    ...(kind === "method" ? { input, output } : {}),
+    source: { path: filePath, segments: ranges.map((range, index) => ({ range, text: sources[index] })) },
+    steps: steps.map(({ text, tone, startLine, endLine }, index) => ({
+      id: stepId(blockId, index + 1), text, tone, startLine: startLine!, endLine: endLine!,
+    })),
+  };
 }
 
 /** 按项目相对路径构建目录树，并输出目录与文件数组。 */
 function buildDirectories(
-  selected: SelectedMethod[],
-  spec: MapSpec,
+  selected: ExplainedBlock[],
+  spec: BuildInput,
 ): Pick<MapData, "directories" | "files"> {
   // 1. 将入选文件按路径排序并挂到对应目录节点。
-  const filePaths = [...new Set(selected.map(({ method }) => method.filePath))].sort();
+  const filePaths = [...new Set(selected.map(({ block }) => block.filePath))].sort();
   let root: DirectoryNode = { name: "", path: "", files: [], children: new Map() };
   for (const filePath of filePaths) {
     let node = root;
@@ -224,7 +274,7 @@ function compressDirectory(node: DirectoryNode): DirectoryNode {
 function appendDirectory(
   node: DirectoryNode,
   parentId: string | null,
-  spec: MapSpec,
+  spec: BuildInput,
   directories: MapData["directories"],
   files: MapData["files"],
 ): void {
@@ -248,159 +298,132 @@ function appendDirectory(
   }
 }
 
-/** 将静态方法及其解释转换为地图卡片，源码行号从 1 开始。 */
-function buildMethods(explained: ExplainedMethod[]): MapData["methods"] {
-  return explained.map(({ method, entry, explanation }) => ({
-    id: method.blockId,
-    fileId: `file:${method.filePath}`,
-    name: method.name,
-    signature: method.signature ?? method.name,
-    meaning: explanation.meaning,
-    input: explanation.input,
-    output: explanation.output,
-    source: {
-      path: method.filePath,
-      startLine: method.ranges[0].startLine + 1,
-      endLine: method.ranges.at(-1)!.endLine + 1,
-    },
-    defaultExpanded: entry,
-    steps: explanation.steps.map(({ text, tone }, index) => ({
-      id: stepId(method.blockId, index + 1), text, tone,
-    })),
-  }));
-}
-
-/** 用完整方法 ID 和从 1 开始的步骤序号生成步骤 ID。 */
+/** 用完整块 ID 和从 1 开始的步骤序号生成稳定的步骤 ID。 */
 function stepId(blockId: string, index: number): string {
   return `${blockId}::step-${index}`;
 }
 
-/** 解析连线中的方法选择器，要求方法已经入选。 */
-function resolveIncludedMethod(
-  query: MethodGraphQueryService,
-  included: ReadonlyMap<string, ExplainedMethod>,
-  selector: string,
-  field: string,
-): ExplainedMethod {
-  const { blockId } = query.resolveMethod(selector);
-  const selection = included.get(blockId);
-  if (!selection) {
-    throw new Error(`${field}: method "${blockId}" is not included in MapSpec.methods.`);
-  }
-  return selection;
+/** 判断地图输入提供的文本是否为非空字符串。 */
+function nonEmpty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
 }
 
-/** 将源方法和静态边序号转换成覆盖表的键。 */
-function overrideKey(blockId: string, edgeIndex: number): string {
-  return `${blockId}\0${edgeIndex}`;
-}
-
-/** 校验调用覆盖并返回按源方法与边序号查找的目标 ID 列表。 */
+/** 核对本图的调用覆盖和实际调用编号，按静态边存放目标列表。 */
 function resolveOverrides(
-  query: MethodGraphQueryService,
-  included: ReadonlyMap<string, ExplainedMethod>,
-  overrides: MapCallOverride[],
-): Map<string, string[]> {
-  const targetsByEdge = new Map<string, string[]>();
-  // 1. 确认覆盖中的源方法和所有目标方法都已入选。
+  included: ReadonlyMap<string, ExplainedBlock>,
+  overrides: BuildCallOverride[],
+): Map<CallEdge, CallTarget[]> {
+  const targetsByEdge = new Map<CallEdge, CallTarget[]>();
   for (const [index, override] of overrides.entries()) {
-    const field = `MapSpec.callOverrides[${index}]`;
-    const source = resolveIncludedMethod(query, included, override.sourceMethod, `${field}.sourceMethod`);
-    if (!Number.isInteger(override.edgeIndex) || override.edgeIndex < 0) {
-      throw new Error(`${field}.edgeIndex must be a non-negative integer.`);
+    const field = `build.callOverrides[${index}]`;
+    const source = included.get(override?.sourceBlockId);
+    const edge = source?.edges.find(({ edgeIndex }) => edgeIndex === override.edgeIndex);
+    if (!edge) throw new Error(`${field} must identify a static call by blockId and edgeIndex in the map.`);
+    if (targetsByEdge.has(edge)) throw new Error(`${field} repeats an earlier override for this static call.`);
+    if (!Array.isArray(override.targetBlockIds) ||
+        !override.targetBlockIds.every((blockId) => included.has(blockId))) {
+      throw new Error(`${field}.targetBlockIds must be an array of selected block IDs.`);
     }
-    if (!Array.isArray(override.targetMethods)) {
-      throw new Error(`${field}.targetMethods must be an array.`);
-    }
-    const targetIds = override.targetMethods.map((selector, targetIndex) =>
-      resolveIncludedMethod(query, included, selector, `${field}.targetMethods[${targetIndex}]`).method.blockId,
-    );
-    targetsByEdge.set(overrideKey(source.method.blockId, override.edgeIndex), targetIds);
+    targetsByEdge.set(edge, [...new Set(override.targetBlockIds)].map((blockId) => ({ kind: "block", blockId })));
   }
   return targetsByEdge;
 }
 
-/** 按解释的步骤绑定生成静态连线，再附加配方中的跨岛连线。 */
+/** 为静态调用确定图内目标，按入选实现的数量决定是否需要接口分支。 */
+function getStaticTargets(
+  store: BlockGraphStore,
+  included: ReadonlyMap<string, ExplainedBlock>,
+  calleeBlockId: string,
+): CallTarget[] {
+  // 1. 沿实现关系找到入选块，去掉同一实现的重复路径。
+  const reachable = new Set([calleeBlockId]);
+  for (const blockId of reachable) {
+    for (const { implMethodId } of store.getImplementationsOfBase(blockId)) reachable.add(implMethodId);
+  }
+  reachable.delete(calleeBlockId);
+  const implementationBlockIds = [...reachable].filter((blockId) => included.has(blockId));
+
+  // 2. 多个候选实现共用一个轻量接口目标，单个候选实现直接成为目标。
+  if (implementationBlockIds.length > 1) {
+    const base = store.getBlockById(calleeBlockId)!;
+    return [{ kind: "interface", blockId: calleeBlockId, name: base.name, signature: base.signature, implementationBlockIds }];
+  }
+  const blockId = implementationBlockIds[0] ?? calleeBlockId;
+  return included.has(blockId) ? [{ kind: "block", blockId }] : [];
+}
+
+/** 根据步骤绑定生成静态连线，并拼接本图单独声明的桥接。 */
 function buildCalls(
-  store: MethodGraphStore,
-  query: MethodGraphQueryService,
-  spec: MapSpec,
-  explained: ExplainedMethod[],
-): MapData["calls"] {
-  // 1. 建立入选方法索引并解析显式调用覆盖。
-  const included = new Map(explained.map((item) => [item.method.blockId, item]));
-  const overrides = resolveOverrides(query, included, spec.callOverrides ?? []);
+  store: BlockGraphStore,
+  spec: BuildInput,
+  included: ReadonlyMap<string, ExplainedBlock>,
+): Pick<MapData, "calls" | "warnings"> {
+  const overrides = resolveOverrides(included, spec.callOverrides ?? []);
   const calls: MapData["calls"] = [];
+  const warnings: MapData["warnings"] = [];
+  const staticTargets = new Map<string, CallTarget[]>();
 
-  // 2. 逐个步骤匹配静态调用边和对应的图内目标。
-  for (const { method, explanation } of explained) {
-    const sourceMethodId = method.blockId;
-    const edgesByIndex = new Map(store.getOutgoingCalls(sourceMethodId).map((edge) => [edge.edgeIndex, edge]));
-    for (const [stepIndex, step] of explanation.steps.entries()) {
-      for (const binding of step.calls ?? []) {
-        const edge = edgesByIndex.get(binding.edgeIndex);
-        if (!edge) {
-          throw new Error(
-            `Static graph changed: "${sourceMethodId}" has no edgeIndex ${binding.edgeIndex}. Run "prepare" and "save" again.`,
-          );
-        }
+  for (const { block, edges, explanation } of included.values()) {
+    // 1. 为当前块建立静态调用编号到步骤的索引。
+    const sourceBlockId = block.blockId;
+    const byEdgeIndex = new Map<number, { sourceStepId: string; kind: CallKind; label: string; tag?: string }>();
+    for (const [index, step] of explanation.steps.entries()) {
+      for (const { edgeIndex, kind, label, tag } of step.calls ?? []) {
+        byEdgeIndex.set(edgeIndex, { sourceStepId: stepId(sourceBlockId, index + 1), kind, label, tag });
+      }
+    }
 
-        // 空覆盖也有含义，会主动截断调用。直接入选的接口仍保留为目标。
-        const targetIds = overrides.get(overrideKey(sourceMethodId, binding.edgeIndex))
-          ?? (included.has(edge.calleeBlockId)
-            ? [edge.calleeBlockId]
-            : store.getImplementationsOfBase(edge.calleeBlockId)
-                .map(({ implMethodId }) => implMethodId)
-                .filter((implMethodId) => included.has(implMethodId)));
-        for (const targetMethodId of targetIds) {
-          calls.push({
-            id: `call:${sourceMethodId}#e${binding.edgeIndex}->${targetMethodId}`,
-            sourceMethodId,
-            sourceStepId: stepId(sourceMethodId, stepIndex + 1),
-            targetMethodId,
-            kind: binding.kind,
-            ...(binding.tag ? { tag: binding.tag } : {}),
-            label: binding.label,
-          });
-        }
+    // 2. 对每个独立调用点应用覆盖或默认目标，并报告未绑定的图内调用点。
+    for (const edge of edges) {
+      const { callerBlockId, ...site } = edge;
+      const { edgeIndex, calleeBlockId } = site;
+      let targets = overrides.get(edge);
+      if (!targets) {
+        targets = staticTargets.get(calleeBlockId) ?? getStaticTargets(store, included, calleeBlockId);
+        staticTargets.set(calleeBlockId, targets);
+      }
+      if (targets.length === 0) continue;
+
+      const line = site.line + 1;
+      const binding = byEdgeIndex.get(edgeIndex);
+      if (!binding) {
+        warnings.push({ code: "unbound-call", sourceBlockId, edgeIndex, calleeBlockId, line });
+        continue;
+      }
+      for (const target of targets) {
+        calls.push({
+          id: `call:${JSON.stringify([sourceBlockId, edgeIndex, target.blockId])}`,
+          sourceBlockId, target, ...binding, callSite: { ...site, line },
+        });
       }
     }
   }
 
-  // 3. 将跨岛触发连线挂到配方指定的源步骤。
-  (spec.bridges ?? []).forEach((bridge, index) => calls.push(resolveBridge(query, included, bridge, index)));
-  return calls;
-}
-
-/** 校验并转换一条跨岛连线，步骤序号按配方的 1-based 规则解析。 */
-function resolveBridge(
-  query: MethodGraphQueryService,
-  included: ReadonlyMap<string, ExplainedMethod>,
-  bridge: MapBridge,
-  index: number,
-): MapData["calls"][number] {
-  // 1. 解析连线两端，校验源步骤和标签文案。
-  const field = `MapSpec.bridges[${index}]`;
-  const { method: source, explanation } = resolveIncludedMethod(query, included, bridge.sourceMethod, `${field}.sourceMethod`);
-  const { method: target } = resolveIncludedMethod(query, included, bridge.targetMethod, `${field}.targetMethod`);
-  const { sourceStepIndex, label } = bridge;
-  if (!Number.isInteger(sourceStepIndex) || sourceStepIndex < 1 || sourceStepIndex > explanation.steps.length) {
-    throw new Error(`${field}.sourceStepIndex must be an integer between 1 and ${explanation.steps.length}.`);
+  // 3. 添加桥接。一个源步骤到同一目标只展示一条桥接关系。
+  const bridgeIds = new Set<string>();
+  for (const [index, bridge] of (spec.bridges ?? []).entries()) {
+    const field = `build.bridges[${index}]`;
+    const source = included.get(bridge?.sourceBlockId);
+    if (!source || !included.has(bridge.targetBlockId)) {
+      throw new Error(`${field} must connect two selected blocks.`);
+    }
+    const { sourceBlockId, sourceStepIndex, targetBlockId, label, tag } = bridge;
+    if (!Number.isInteger(sourceStepIndex) || sourceStepIndex < 1 || sourceStepIndex > source.explanation.steps.length) {
+      throw new Error(`${field}.sourceStepIndex must identify a step in the source explanation.`);
+    }
+    if (!nonEmpty(label) || (tag !== undefined && !nonEmpty(tag))) {
+      throw new Error(`${field}.label and any provided tag must be non-empty strings.`);
+    }
+    const id = `bridge:${JSON.stringify([sourceBlockId, sourceStepIndex, targetBlockId])}`;
+    if (bridgeIds.has(id)) continue;
+    bridgeIds.add(id);
+    calls.push({
+      id, sourceBlockId, sourceStepId: stepId(sourceBlockId, sourceStepIndex),
+      target: { kind: "block", blockId: targetBlockId }, kind: "bridge", label, tag,
+    });
   }
-  if (typeof label !== "string" || !label.trim()) {
-    throw new Error(`${field}.label must be a non-empty string.`);
-  }
 
-  // 2. 生成挂到该步骤的跨岛连线。
-  return {
-    id: `bridge:${index}:${source.blockId}->${target.blockId}`,
-    sourceMethodId: source.blockId,
-    sourceStepId: stepId(source.blockId, sourceStepIndex),
-    targetMethodId: target.blockId,
-    kind: "bridge",
-    tag: bridge.tag?.trim() || "解耦触发",
-    label,
-  };
+  return { calls, warnings };
 }
 
 /** 从引擎模块的位置定位仓库根目录下的默认模板。 */
@@ -425,7 +448,7 @@ export function writeMapOutput(mapData: MapData, outputDir: string, templateDir 
   mkdirSync(dirname(mapDataPath), { recursive: true });
   writeFileSync(
     mapDataPath,
-    `// Auto-generated by code-map engine (build-map).\nexport const mapData = ${JSON.stringify(mapData, null, 2)};\n`,
+    `// Auto-generated by code-map engine (build).\nexport const mapData = ${JSON.stringify(mapData, null, 2)};\n`,
     "utf8",
   );
 
@@ -433,10 +456,11 @@ export function writeMapOutput(mapData: MapData, outputDir: string, templateDir 
   return {
     outputDir,
     mapDataPath,
+    warnings: mapData.warnings,
     stats: {
       directories: mapData.directories.length,
       files: mapData.files.length,
-      methods: mapData.methods.length,
+      blocks: mapData.blocks.length,
       calls: mapData.calls.length,
     },
   };

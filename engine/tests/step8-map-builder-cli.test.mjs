@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { computeBlockDigest } from "../dist/graph/block-source.js";
-import { buildMapData, MethodGraphStore, runCli, writeMapOutput } from "../dist/app/index.js";
+import { buildMapData, BlockGraphStore, runCli, writeMapOutput } from "../dist/app/index.js";
 
 function temporaryDirectory(t) {
   const dir = mkdtempSync(join(tmpdir(), "codemap-step8-"));
@@ -13,12 +13,12 @@ function temporaryDirectory(t) {
   return dir;
 }
 
-function explanation(meaning, calls = []) {
+function explanation(meaning, calls = [], startLine = 1, endLine = startLine) {
   return {
     meaning,
     input: { summary: "接收调用参数" },
     output: { summary: "返回处理结果" },
-    steps: [{ text: meaning, tone: "normal", calls }],
+    steps: [{ text: meaning, tone: "normal", startLine, endLine, calls }],
   };
 }
 
@@ -43,9 +43,9 @@ function rebuildStore(store, methods, callEdges = [], implEdges = []) {
 
 test("Stage 3 map builder: nested directories, multiple entries, and static calls plus bridges", async (t) => {
   const project = temporaryDirectory(t);
-  const store = new MethodGraphStore(":memory:");
+  const store = new BlockGraphStore(":memory:");
   try {
-    // 1. 写入 SQLite 底图和缓存。临时项目目录没有源码文件。
+    // 1. 写入源码文件、静态底图和解释缓存。
     const base = "src/main/java/demo";
     const entry = makeMethod(`${base}/cms/controller/PortalController.java`, "void entryA() {}");
     const banner = makeMethod(`${base}/cms/service/impl/BannerServiceImpl.java`, "void list() {}");
@@ -57,7 +57,7 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
     const payBase = makeMethod(`${base}/cms/service/PayStrategy.java`, "void pay();", false);
     const log = makeMethod(`${base}/LogUtil.java`, "void info() {}");
     const included = [entry, banner, wechat, alipay, mapper, listener];
-    const callEdges = [bannerBase, mapper, payBase, log].map((target, edgeIndex) => ({
+    const callEdges = [bannerBase, mapper, payBase, log, mapper, mapper].map((target, edgeIndex) => ({
       callerBlockId: entry.blockId, edgeIndex, calleeBlockId: target.blockId,
       line: 0, rangeIndex: 0, relLine: 0, startCol: edgeIndex, endCol: edgeIndex + 1,
     }));
@@ -66,20 +66,27 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
       { baseMethodId: payBase.blockId, implMethodId: wechat.blockId },
       { baseMethodId: payBase.blockId, implMethodId: alipay.blockId },
     ];
-    rebuildStore(store, [...included, bannerBase, payBase, log], callEdges, implEdges);
+    const allBlocks = [...included, bannerBase, payBase, log];
+    entry.digest = computeBlockDigest(entry.blockId, [entry.signature], callEdges);
+    for (const { filePath, signature } of allBlocks) {
+      const path = join(project, filePath);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, signature);
+    }
+    rebuildStore(store, allBlocks, callEdges, implEdges);
 
-    const override = { sourceMethod: "PortalController#entryA", edgeIndex: 2, targetMethods: ["WechatPayImpl#pay"] };
+    const override = { sourceBlockId: entry.blockId, edgeIndex: 2, targetBlockIds: [wechat.blockId, wechat.blockId] };
     const bridge = {
-      sourceMethod: "PortalController#entryA", sourceStepIndex: 2, targetMethod: listener.blockId,
-      tag: " MQ触发 ", label: "消费优惠券消息",
+      sourceBlockId: entry.blockId, sourceStepIndex: 2, targetBlockId: listener.blockId,
+      tag: "MQ触发", label: "消费优惠券消息",
     };
     const spec = {
       title: "门户优惠券",
-      subtitle: "两个业务入口",
-      methods: [
-        ...included.map(({ blockId }) => ({ method: blockId })),
-        { method: "PortalController#entryA", entry: true },
-        { method: listener.blockId, entry: true },
+      description: "两个业务入口",
+      blocks: [
+        ...included.map(({ blockId }) => ({ blockId })),
+        { blockId: entry.blockId, entry: true },
+        { blockId: listener.blockId, entry: true, defaultExpanded: false },
       ],
       directoryDescriptions: { [`${base}/cms`]: "内容管理", service: "业务服务", [base]: "示例代码" },
       fileDescriptions: { [mapper.filePath]: "订单查询接口" },
@@ -87,43 +94,29 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
       bridges: [bridge],
     };
 
-    assert.throws(() => buildMapData(store, project, spec), (err) => {
-      assert.match(err.message, /prepare.*save/);
-      for (const method of included) assert.ok(err.message.includes(method.blockId));
-      return true;
-    });
-    const entryExplanation = explanation("组织门户首页", callEdges.map(({ edgeIndex }) => ({
+    assert.deepEqual(buildMapData(store, project, spec).errors, included.map(({ blockId, filePath }) => ({
+      blockId, filePath, code: "missing-explanation",
+    })));
+    const entryExplanation = explanation("组织门户首页", callEdges.slice(0, -1).map(({ edgeIndex }) => ({
       edgeIndex, kind: "conditional", tag: "同步", label: `调用 ${edgeIndex}`,
     })));
-    entryExplanation.steps.push({ text: "发布优惠券消息", tone: "normal" });
-    for (const method of included) {
-      store.saveExplanation(method,
-        method === entry ? entryExplanation : explanation(`处理 ${method.name}`),
-      );
+    entryExplanation.steps.push({ text: "发布优惠券消息", tone: "normal", startLine: 1, endLine: 1 });
+    for (const block of included) {
+      store.saveExplanation(block, block === entry ? entryExplanation : explanation(`处理 ${block.name}`));
     }
 
-    // 2. 检查公开数据结构及各类连线的优先级。
+    // 2. 检查块卡片、目录树及各类连线的优先级。
     const data = buildMapData(store, project, spec);
-    assert.deepEqual(data.meta, { title: spec.title, subtitle: spec.subtitle });
-    assert.deepEqual(data.methods.map(({ id }) => id), included.map(({ blockId }) => blockId));
-    assert.deepEqual(data.methods.filter((method) => method.defaultExpanded).map(({ id }) => id), [
+    assert.deepEqual(data.meta, { title: spec.title, description: spec.description });
+    assert.deepEqual(data.blocks.map(({ blockId }) => blockId), included.map(({ blockId }) => blockId));
+    assert.deepEqual(data.blocks.filter(({ entry }) => entry).map(({ blockId }) => blockId), [
       entry.blockId, listener.blockId,
     ]);
-    assert.deepEqual(data.methods[0], {
-      id: entry.blockId,
-      fileId: `file:${entry.filePath}`,
-      name: entry.name,
-      signature: entry.signature,
-      meaning: entryExplanation.meaning,
-      input: entryExplanation.input,
-      output: entryExplanation.output,
-      source: { path: entry.filePath, startLine: 1, endLine: 1 },
-      defaultExpanded: true,
-      steps: [
-        { id: `${entry.blockId}::step-1`, text: "组织门户首页", tone: "normal" },
-        { id: `${entry.blockId}::step-2`, text: "发布优惠券消息", tone: "normal" },
-      ],
+    assert.deepEqual(data.blocks.filter(({ defaultExpanded }) => defaultExpanded).map(({ blockId }) => blockId), [entry.blockId]);
+    assert.deepEqual(data.blocks[0].source, {
+      path: entry.filePath, segments: [{ text: entry.signature, range: entry.ranges[0] }],
     });
+    assert.deepEqual(data.blocks[0].steps.map(({ startLine, endLine }) => [startLine, endLine]), [[1, 1], [1, 1]]);
     assert.deepEqual(data.directories.map(({ path, parentId }) => [path, parentId]), [
       [base, null],
       [`${base}/cms`, `dir:${base}`],
@@ -141,57 +134,50 @@ test("Stage 3 map builder: nested directories, multiple entries, and static call
       id: `file:${mapper.filePath}`, directoryId: `dir:${base}/cms/service/helper`,
       path: mapper.filePath, name: "OrderMapper.java", description: "订单查询接口",
     });
-    assert.deepEqual(data.calls.map(({ targetMethodId }) => targetMethodId), [
-      banner.blockId, mapper.blockId, wechat.blockId, listener.blockId,
+    assert.deepEqual(data.calls.map(({ target }) => target.blockId), [
+      banner.blockId, mapper.blockId, wechat.blockId, mapper.blockId, listener.blockId,
     ]);
-    assert.deepEqual(data.calls[0], {
-      id: `call:${entry.blockId}#e0->${banner.blockId}`, sourceMethodId: entry.blockId,
-      sourceStepId: data.methods[0].steps[0].id, targetMethodId: banner.blockId,
-      kind: "conditional", tag: "同步", label: "调用 0",
-    });
-    assert.deepEqual(data.calls[3], {
-      id: `bridge:0:${entry.blockId}->${listener.blockId}`, sourceMethodId: entry.blockId,
-      sourceStepId: data.methods[0].steps[1].id, targetMethodId: listener.blockId,
-      kind: "bridge", tag: "MQ触发", label: bridge.label,
-    });
-    assert.ok(data.calls.every((call) => !("targetSide" in call) && !("lane" in call)));
-    const ids = [
-      ...data.directories, ...data.files, ...data.methods, ...data.methods.flatMap(({ steps }) => steps),
-    ].map(({ id }) => id);
-    assert.equal(new Set(ids).size, ids.length);
+    assert.equal(data.calls[0].callSite.edgeIndex, 0);
+    assert.equal(data.calls[0].sourceStepId, data.blocks[0].steps[0].id);
+    assert.equal(data.calls.at(-1).label, bridge.label);
+    assert.equal(data.calls.at(-1).sourceStepId, data.blocks[0].steps[1].id);
+    assert.equal(new Set(data.calls.map(({ id }) => id)).size, data.calls.length);
+    assert.deepEqual(data.warnings, [{
+      code: "unbound-call", sourceBlockId: entry.blockId, edgeIndex: 5, calleeBlockId: mapper.blockId, line: 1,
+    }]);
 
     const withoutOverride = buildMapData(store, project, { ...spec, callOverrides: [] });
-    assert.deepEqual(new Set(withoutOverride.calls.slice(2, 4).map(({ targetMethodId }) => targetMethodId)),
-      new Set([wechat.blockId, alipay.blockId]));
-    const truncated = buildMapData(store, project, {
-      ...spec, callOverrides: [{ ...override, targetMethods: [] }],
-      bridges: [{ ...bridge, tag: " " }],
+    assert.deepEqual(withoutOverride.calls[2].target, {
+      kind: "interface", blockId: payBase.blockId, name: payBase.name, signature: payBase.signature,
+      implementationBlockIds: [alipay.blockId, wechat.blockId],
     });
-    assert.deepEqual(truncated.calls.map(({ targetMethodId }) => targetMethodId), [
-      banner.blockId, mapper.blockId, listener.blockId,
+    const truncated = buildMapData(store, project, {
+      ...spec, callOverrides: [{ ...override, targetBlockIds: [] }],
+    });
+    assert.deepEqual(truncated.calls.map(({ target }) => target.blockId), [
+      banner.blockId, mapper.blockId, mapper.blockId, listener.blockId,
     ]);
-    assert.equal(truncated.calls.at(-1).tag, "解耦触发");
 
-    // 3. 检查入口及调用绑定错误，以及可导入的模板输出。
+    // 3. 校验地图输入，并列齐多个不能生成的块。
     assert.throws(() => buildMapData(store, project, { ...spec, title: " " }), /title/);
-    assert.throws(() => buildMapData(store, project, { ...spec, methods: [] }), /methods/);
-    assert.throws(() => buildMapData(store, project, {
-      ...spec, methods: [{ method: entry.blockId }],
-    }), /entry/);
+    assert.throws(() => buildMapData(store, project, { ...spec, blocks: [] }), /blocks/);
     assert.throws(() => buildMapData(store, project, {
       ...spec, bridges: [{ ...bridge, sourceStepIndex: 3 }],
     }), /sourceStepIndex/);
-    rebuildStore(store, [...included, bannerBase, payBase, log], callEdges.slice(0, -1), implEdges);
-    assert.throws(() => buildMapData(store, project, spec), /edgeIndex 3.*prepare.*save/);
-
+    writeFileSync(join(project, banner.filePath), "edited");
+    store.saveExplanation(wechat, { ...explanation("付款"), steps: [{ text: "付款", tone: "normal" }] });
+    assert.deepEqual(buildMapData(store, project, spec).errors.map(({ blockId, code }) => ({ blockId, code })), [
+      { blockId: banner.blockId, code: "stale-source" },
+      { blockId: wechat.blockId, code: "invalid-explanation" },
+    ]);
     const templateDir = createTemplate(project);
     const output = writeMapOutput(data, join(project, "output"), templateDir);
-    assert.deepEqual(output.stats, { directories: 7, files: 6, methods: 6, calls: 4 });
+    assert.deepEqual(output.stats, { directories: 7, files: 6, blocks: 6, calls: 5 });
     assert.equal(existsSync(join(output.outputDir, "index.html")), true);
     assert.equal(existsSync(join(output.outputDir, "node_modules")), false);
     assert.equal(existsSync(join(output.outputDir, "dist")), false);
     const { mapData } = await import(pathToFileURL(output.mapDataPath).href);
-    assert.deepEqual(mapData, data);
+    assert.deepEqual(mapData, JSON.parse(JSON.stringify(data)));
   } finally {
     store.close();
   }
@@ -218,13 +204,13 @@ function invokeCli(args, { stdin, expectedCode = 0 } = {}) {
   return JSON.parse(stdout[0]);
 }
 
-test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", async (t) => {
+test("Stage 3 CLI: node, partial save, retry, and both map output modes", async (t) => {
   const project = temporaryDirectory(t);
   const dbPath = join(project, "graph.sqlite");
   const base = "src/main/java/demo";
   const entry = makeMethod(`${base}/order/OrderController.java`, "void submit() {}");
   const service = makeMethod(`${base}/order/OrderService.java`, "void place() {}");
-  const store = new MethodGraphStore(dbPath);
+  const store = new BlockGraphStore(dbPath);
   try {
     rebuildStore(store, [entry, service]);
   } finally {
@@ -237,16 +223,16 @@ test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", asy
   }
 
   const args = ["--project", project, "--db", dbPath];
-  const prepare = ["prepare", ...args];
-  const first = invokeCli([...prepare, "--method", "OrderController#submit", "--method", service.blockId]);
-  assert.deepEqual(first.cached, []);
-  assert.deepEqual(first.pending.map(({ blockId }) => blockId), [entry.blockId, service.blockId]);
-  const fromStdin = invokeCli([...prepare, "--input", "-"], { stdin: JSON.stringify([entry.blockId]) });
-  assert.deepEqual(fromStdin, { cached: [], pending: [first.pending[0]] });
+  const node = ["node", ...args, "--view", "full"];
+  const first = invokeCli([...node, "--id", entry.blockId, "--id", service.blockId]);
+  assert.deepEqual(first.blocks.map(({ blockId }) => blockId), [entry.blockId, service.blockId]);
+  assert.ok(first.blocks.every(({ cached, stale }) => !cached && !stale));
+  const fromStdin = invokeCli([...node, "--input", "-"], { stdin: JSON.stringify([entry.blockId]) });
+  assert.deepEqual(fromStdin.blocks, [first.blocks[0]]);
 
-  const save = ["save", ...args, "--input", "-"];
-  const submit = { method: entry.blockId, digest: first.pending[0].digest, explanation: explanation("提交订单") };
-  const place = { method: service.blockId, digest: first.pending[1].digest, explanation: explanation("创建订单") };
+  const save = ["savenode", ...args, "--input", "-"];
+  const submit = { blockId: entry.blockId, digest: first.blocks[0].digest, explanation: explanation("提交订单") };
+  const place = { blockId: service.blockId, digest: first.blocks[1].digest, explanation: explanation("创建订单") };
   const partial = invokeCli(save, {
     stdin: JSON.stringify([submit, { ...place, explanation: {} }]), expectedCode: 1,
   });
@@ -257,21 +243,19 @@ test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", asy
   const retry = invokeCli(save, { stdin: JSON.stringify([place]) });
   assert.deepEqual(retry.failed, []);
   assert.equal(retry.saved[0].blockId, service.blockId);
-  const cached = invokeCli([...prepare, "--method", entry.blockId]);
-  assert.deepEqual(cached.pending, []);
-  assert.deepEqual(cached.cached[0].explanation, submit.explanation);
-  assert.deepEqual(invokeCli([...prepare, "--method", entry.blockId, "--force"]), {
-    cached: [], pending: [first.pending[0]],
-  });
+  const cached = invokeCli(["node", ...args, "--view", "cache", "--id", entry.blockId]);
+  assert.equal(cached.blocks[0].cached, true);
+  assert.deepEqual(cached.blocks[0].explanation, submit.explanation);
+  assert.equal(Object.hasOwn(cached.blocks[0], "ranges"), false);
 
   const spec = {
     title: "提交订单",
-    methods: [{ method: entry.blockId, entry: true }, { method: service.blockId }],
+    blocks: [{ blockId: entry.blockId, entry: true }, { blockId: service.blockId }],
   };
-  const specPath = join(project, "map-spec.json");
+  const specPath = join(project, "map.json");
   writeFileSync(specPath, JSON.stringify(spec));
-  const map = invokeCli(["build-map", ...args, "--spec", specPath]);
-  assert.equal(map.methods.length, 2);
+  const map = invokeCli(["build", ...args, "--input", specPath]);
+  assert.equal(map.blocks.length, 2);
   assert.deepEqual(map.directories, [
     { id: `dir:${base}`, name: base, path: base, parentId: null },
     { id: `dir:${base}/order`, name: "order", path: `${base}/order`, parentId: `dir:${base}` },
@@ -279,12 +263,12 @@ test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", asy
   assert.ok(map.files.every(({ directoryId }) => directoryId === `dir:${base}/order`));
   const outputDir = join(project, "output");
   const output = invokeCli(
-    ["build-map", ...args, "--spec", "-", "--output", outputDir, "--template", createTemplate(project)],
+    ["build", ...args, "--input", "-", "--output", outputDir, "--template", createTemplate(project)],
     { stdin: JSON.stringify(spec) },
   );
   assert.deepEqual(output, {
     outputDir, mapDataPath: join(outputDir, "src", "map-data.js"),
-    stats: { directories: 2, files: 2, methods: 2, calls: 0 },
+    stats: { directories: 2, files: 2, blocks: 2, calls: 0 }, warnings: [],
   });
   const { mapData } = await import(pathToFileURL(output.mapDataPath).href);
   assert.deepEqual(mapData, map);
@@ -293,53 +277,52 @@ test("Stage 3 CLI: prepare, partial save, retry, and both map output modes", asy
 const bizeduIndex = process.env.CODE_MAP_BIZEDU_INDEX ?? "D:\\bizedu\\BizEdu-server-codemap-analysis\\index.scip";
 const bizeduSource = process.env.CODE_MAP_BIZEDU_SOURCE ?? "D:\\bizedu\\BizEdu-server";
 
-test("Stage 3 BizEdu: rebuild through map export, including interface dispatch and recursion", {
+test("Stage 3 BizEdu: index through map export, including interface dispatch and recursion", {
   skip: !existsSync(bizeduIndex) || !existsSync(bizeduSource),
 }, async (t) => {
   const temp = temporaryDirectory(t);
   const args = ["--project", bizeduSource, "--db", join(temp, "graph.sqlite")];
-  const rebuilt = invokeCli(["rebuild", ...args, "--scip", bizeduIndex]);
+  const rebuilt = invokeCli(["index", ...args, "--scip", bizeduIndex]);
   assert.ok(rebuilt.stats.implEdges > 0);
-  const [entry] = invokeCli(["find", ...args, "--query", "/mobile/home"]);
+  const [entry] = invokeCli(["search", ...args, "--query", "/mobile/home"]).blocks;
   assert.equal(entry.name, "mobileHome");
-  const graph = invokeCli(["subgraph", ...args, "--method", entry.blockId, "--depth", "4"]);
+  const graph = invokeCli(["subgraph", ...args, "--id", entry.blockId, "--direction", "down", "--depth", "4"]);
   const selected = graph.blocks.filter(({ blockId }) => blockId === entry.blockId || blockId.includes("ServiceImpl#"));
   assert.equal(selected.length, 7);
   assert.equal(graph.implEdges.length, 4);
-  const { pending, cached } = invokeCli(["prepare", ...args, "--input", "-"], {
+  const { blocks } = invokeCli(["node", ...args, "--input", "-", "--view", "full"], {
     stdin: JSON.stringify(selected.map(({ blockId }) => blockId)),
   });
-  assert.deepEqual(cached, []);
-  assert.equal(pending.length, 7);
-  const saved = invokeCli(["save", ...args, "--input", "-"], {
-    stdin: JSON.stringify(pending.map(({ blockId, name, digest, calls }) => ({
-      method: blockId,
-      digest,
-      explanation: explanation(`执行 ${name}`, calls.map(({ edgeIndex, calleeSignature }) => ({
-        edgeIndex, kind: "certain", label: calleeSignature,
-      }))),
+  assert.ok(blocks.every(({ cached, stale }) => !cached && !stale));
+  assert.equal(blocks.length, 7);
+  const saved = invokeCli(["savenode", ...args, "--input", "-"], {
+    stdin: JSON.stringify(blocks.map(({ blockId, name, digest, calls, ranges }) => ({
+      blockId, digest,
+      explanation: explanation(`执行 ${name}`, calls.map(({ edgeIndex, calleeBlockId }) => ({
+        edgeIndex, kind: "certain", label: calleeBlockId,
+      })), ranges[0].startLine + 1),
     }))),
   });
   assert.equal(saved.saved.length, 7);
   assert.deepEqual(saved.failed, []);
 
-  const output = invokeCli(["build-map", ...args, "--spec", "-", "--output", join(temp, "output")], {
+  const output = invokeCli(["build", ...args, "--input", "-", "--output", join(temp, "output")], {
     stdin: JSON.stringify({
       title: "BizEdu 移动端门户",
-      methods: selected.map(({ blockId }) => ({ method: blockId, entry: blockId === entry.blockId })),
+      blocks: selected.map(({ blockId }) => ({ blockId, entry: blockId === entry.blockId })),
     }),
   });
   assert.equal(existsSync(join(output.outputDir, "index.html")), true);
   const { mapData } = await import(pathToFileURL(output.mapDataPath).href);
-  assert.equal(mapData.methods.length, 7);
-  const entryCalls = mapData.calls.filter(({ sourceMethodId }) => sourceMethodId === entry.blockId);
+  assert.equal(mapData.blocks.length, 7);
+  const entryCalls = mapData.calls.filter(({ sourceBlockId }) => sourceBlockId === entry.blockId);
   assert.equal(entryCalls.length, 4);
   assert.deepEqual(
-    new Set(entryCalls.map(({ targetMethodId }) => targetMethodId)),
+    new Set(entryCalls.map(({ target }) => target.blockId)),
     new Set(graph.implEdges.map(({ implMethodId }) => implMethodId)),
   );
-  const recursive = mapData.methods.find(({ name }) => name === "buildChildren");
+  const recursive = mapData.blocks.find(({ name }) => name === "buildChildren");
   assert.ok(recursive);
-  assert.ok(mapData.calls.some(({ sourceMethodId, targetMethodId }) =>
-    sourceMethodId === recursive.id && targetMethodId === recursive.id));
+  assert.ok(mapData.calls.some(({ sourceBlockId, target }) =>
+    sourceBlockId === recursive.blockId && target.blockId === recursive.blockId));
 });

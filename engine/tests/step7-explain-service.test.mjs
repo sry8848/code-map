@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { computeBlockDigest } from "../dist/graph/block-source.js";
+import { BlockGraphQueryService } from "../dist/graph/query-service.js";
 import { ExplainService } from "../dist/explain/explain-service.js";
-import { MethodGraphStore } from "../dist/storage/sqlite-store.js";
+import { BlockGraphStore } from "../dist/storage/sqlite-store.js";
 
 function setupFixture() {
   const dir = mkdtempSync(join(tmpdir(), "codemap-step7-"));
@@ -83,7 +84,7 @@ function setupFixture() {
   const digestValidate = computeBlockDigest(idValidate, [validateBody], []);
   const digestSelect = computeBlockDigest(idSelect, [selectDecl], []);
 
-  const store = new MethodGraphStore(":memory:");
+  const store = new BlockGraphStore(":memory:");
   store.rebuildStaticGraph({
     blocks: [
       {
@@ -136,24 +137,17 @@ function setupFixture() {
   };
 }
 
-test("Stage 2 unit: prepare splits pending/cached (returning full original explanation), supports force & deduplication", () => {
+test("Stage 2 unit: savenode persists nested explanation and reports unbound calls", () => {
   const fx = setupFixture();
   try {
     const svc = new ExplainService(fx.store, fx.dir);
 
-    // 1. 初始状态全部未缓存，重复传入的选择器自动去重
-    const prep1 = svc.prepare([
-      "OrderController#create",
-      fx.idCreate,
-      "OrderMapper#selectBySku",
-    ]);
-    assert.equal(prep1.cached.length, 0);
-    assert.equal(prep1.pending.length, 2);
-    assert.equal(prep1.pending[0].blockId, fx.idCreate);
-    assert.equal(prep1.pending[0].calls.length, 2);
-    assert.match(prep1.pending[0].numberedSource, /3:\s+public OrderVO create/);
-    assert.equal(prep1.pending[1].blockId, fx.idSelect);
-    assert.equal(prep1.pending[1].hasBody, false);
+    // 1. 完整视图列出内部调用与纯声明方法的程序事实。
+    const query = new BlockGraphQueryService(fx.store, fx.dir);
+    const { blocks } = query.getNodes([fx.idCreate, fx.idSelect], "full");
+    assert.ok(blocks.every(({ cached, stale }) => !cached && !stale));
+    assert.equal(blocks[0].calls.length, 2);
+    assert.equal(blocks[1].hasBody, false);
 
     // 2. 保存 create（含 3 层对称 DTO 嵌套与 1 条未引用 edgeIndex 提醒）和纯声明 Mapper 方法
     const createExplanation = {
@@ -182,12 +176,12 @@ test("Stage 2 unit: prepare splits pending/cached (returning full original expla
       },
       steps: [
         {
-          text: "1. 校验 SKU 非空。",
+          text: "1. 校验 SKU 非空。", startLine: 4, endLine: 4,
           tone: "condition",
           calls: [{ edgeIndex: 0, kind: "certain", label: "参数校验" }],
         },
         {
-          text: "2. 触发异步查询或由上层处理。",
+          text: "2. 触发异步查询或由上层处理。", startLine: 5, endLine: 5,
           tone: "normal",
         },
       ],
@@ -200,35 +194,23 @@ test("Stage 2 unit: prepare splits pending/cached (returning full original expla
         items: [{ name: "sku", type: "String", desc: "商品编码" }],
       },
       output: { summary: "返回匹配的订单视图，无记录返回 null" },
-      steps: [{ text: "1. 执行 OrderMapper SQL 按 sku 查询订单。", tone: "normal" }],
+      steps: [{ text: "1. 执行 OrderMapper SQL 按 sku 查询订单。", tone: "normal", startLine: 3, endLine: 3 }],
     };
 
     const saveRes = svc.save([
-      { method: "OrderController#create", digest: fx.digestCreate, explanation: createExplanation },
-      { method: "OrderMapper#selectBySku", explanation: mapperExplanation },
+      { blockId: fx.idCreate, digest: fx.digestCreate, explanation: createExplanation },
+      { blockId: fx.idSelect, digest: fx.digestSelect, explanation: mapperExplanation },
     ]);
     assert.equal(saveRes.failed.length, 0);
     assert.equal(saveRes.saved.length, 2);
     assert.deepEqual(saveRes.saved[0].unreferencedEdgeIndexes, [1]);
     assert.deepEqual(saveRes.saved[1].unreferencedEdgeIndexes, []);
 
-    // 3. 再次 prepare：已缓存方法直接原样返回完整 explanation，不再吐源码
-    const prep2 = svc.prepare([
-      "OrderController#create",
-      "OrderController#validate",
-      "OrderMapper#selectBySku",
-    ]);
-    assert.equal(prep2.cached.length, 2);
-    assert.equal(prep2.pending.length, 1);
-    assert.equal(prep2.pending[0].blockId, fx.idValidate);
-    assert.deepEqual(prep2.cached[0].explanation, createExplanation);
-    assert.deepEqual(prep2.cached[1].explanation, mapperExplanation);
-
-    // 4. force: true 时忽略已有缓存，全部进入 pending
-    const prepForce = svc.prepare(["OrderController#create"], { force: true });
-    assert.equal(prepForce.cached.length, 0);
-    assert.equal(prepForce.pending.length, 1);
-    assert.equal(prepForce.pending[0].blockId, fx.idCreate);
+    // 3. 从缓存视图读回相同的解释和步骤行号。
+    const cached = query.getNodes([fx.idCreate, fx.idValidate, fx.idSelect], "cache").blocks;
+    assert.deepEqual(cached[0].explanation, createExplanation);
+    assert.equal(cached[1].explanation, null);
+    assert.deepEqual(cached[2].explanation, mapperExplanation);
   } finally {
     fx.store.close();
     rmSync(fx.dir, { recursive: true, force: true });
@@ -244,7 +226,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
       meaning: "校验 SKU 参数不能为空",
       input: { summary: "待校验 SKU" },
       output: { summary: "无返回值；为空时抛出 IllegalArgumentException" },
-      steps: [{ text: "1. 判空并抛出非法参数异常。", tone: "error" }],
+      steps: [{ text: "1. 判空并抛出非法参数异常。", tone: "error", startLine: 8, endLine: 8 }],
     };
 
     const badCreateExp = {
@@ -274,7 +256,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
       },
       steps: [
         {
-          text: "1. 重复和越界调用测试",
+          text: "1. 重复和越界调用测试", startLine: 4, endLine: 7,
           tone: "bad-tone",
           calls: [
             { edgeIndex: 0, kind: "certain", label: "首次引用 0" },
@@ -286,8 +268,8 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
     };
 
     const res = svc.save([
-      { method: "OrderController#validate", digest: fx.digestValidate, explanation: validValidateExp },
-      { method: "OrderController#create", digest: "wrong-digest", explanation: badCreateExp },
+      { blockId: fx.idValidate, digest: fx.digestValidate, explanation: validValidateExp },
+      { blockId: fx.idCreate, digest: "wrong-digest", explanation: badCreateExp },
     ]);
 
     // 合法的第 1 条已落库，非法的第 2 条被拦截并列出所有精确错误路径
@@ -297,15 +279,16 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
     assert.equal(res.failed[0].index, 1);
 
     const joined = res.failed[0].errors.join("\n");
-    assert.match(joined, /digest.*mismatch/i);
+    assert.match(joined, /digest.*match/i);
     assert.match(joined, /meaning/);
     assert.match(joined, /input\.summary/);
     assert.match(joined, /output\.items\[0\]\.fields\[0\]\.fields\[0\]\.fields.*max nesting depth/i);
     assert.match(joined, /steps\[0\]\.tone/);
+    assert.match(joined, /steps\[0\].*within one source range/);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.edgeIndex.*duplicate/i);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.kind/);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.label/);
-    assert.match(joined, /steps\[0\]\.calls\[2\]\.edgeIndex.*out of range \[0, 1\]/i);
+    assert.match(joined, /steps\[0\]\.calls\[2\]\.edgeIndex.*no static call/i);
 
     // 确认 validate 确实已存入 SQLite，而 create 未写入脏数据
     assert.ok(fx.store.getExplanation(fx.store.getBlockById(fx.idValidate)));
@@ -316,7 +299,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
   }
 });
 
-test("Stage 2 unit: prepare and save both surface clear stale error when disk source changed without rebuild", () => {
+test("Stage 2 unit: node and savenode report a stale block when its file changes after index", () => {
   const fx = setupFixture();
   try {
     const svc = new ExplainService(fx.store, fx.dir);
@@ -324,26 +307,23 @@ test("Stage 2 unit: prepare and save both surface clear stale error when disk so
     const oldText = readFileSync(ctrlAbs, "utf8");
     writeFileSync(ctrlAbs, oldText.replace("validate(sku);", "validate(sku.trim());"), "utf8");
 
-    assert.throws(
-      () => svc.prepare(["OrderController#create"]),
-      /Stale methods detected.*rebuild.*OrderController\.java/is,
-    );
-
+    const query = new BlockGraphQueryService(fx.store, fx.dir);
+    assert.equal(query.getNodes([fx.idCreate], "cache").blocks[0].stale, true);
     const saveRes = svc.save([
       {
-        method: "OrderController#create",
+        blockId: fx.idCreate,
         digest: fx.digestCreate,
         explanation: {
           meaning: "下单",
           input: { summary: "sku" },
           output: { summary: "OrderVO" },
-          steps: [{ text: "1. 执行下单", tone: "normal" }],
+          steps: [{ text: "1. 执行下单", tone: "normal", startLine: 4, endLine: 4 }],
         },
       },
     ]);
     assert.equal(saveRes.saved.length, 0);
     assert.equal(saveRes.failed.length, 1);
-    assert.match(saveRes.failed[0].errors[0], /stale.*rebuild/i);
+    assert.match(saveRes.failed[0].errors[0], /stale.*index/i);
   } finally {
     fx.store.close();
     rmSync(fx.dir, { recursive: true, force: true });

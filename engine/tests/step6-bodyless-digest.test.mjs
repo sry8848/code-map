@@ -16,8 +16,8 @@ import {
   ToolInfoSchema,
 } from "@scip-code/scip";
 import { extractMethodGraph } from "../dist/analyzers/java/scip-extractor.js";
-import { MethodGraphQueryService } from "../dist/graph/query-service.js";
-import { MethodGraphStore } from "../dist/storage/sqlite-store.js";
+import { BlockGraphQueryService } from "../dist/graph/query-service.js";
+import { BlockGraphStore } from "../dist/storage/sqlite-store.js";
 
 function writeFiles(root, files) {
   for (const [rel, content] of Object.entries(files)) {
@@ -102,22 +102,22 @@ test("Stage 1 unit: bodyless interface methods (e.g. Mapper/Feign) compute stabl
     assert.equal(g2.blocks[0].digest, m1.digest);
 
     // 写入 SQLite 并按 digest 缓存解释后，cached 为 true、stale 为 false
-    const store = new MethodGraphStore(":memory:");
+    const store = new BlockGraphStore(":memory:");
     try {
       store.rebuildStaticGraph(g2);
       store.saveExplanation(m1, { meaning: "按订单号查询订单", steps: [] });
-      const svc = new MethodGraphQueryService(store, dir);
+      const svc = new BlockGraphQueryService(store, dir);
 
-      const [fresh] = svc.getMethodSources([symSelectByNo]);
+      const [fresh] = svc.getNodes([symSelectByNo], "full").blocks;
       assert.equal(fresh.cached, true);
       assert.equal(fresh.stale, false);
-      assert.match(fresh.numberedSource, /@Select/);
+      assert.match(fresh.signature, /@Select/);
 
       // 磁盘上修改声明注解但未重跑 rebuild，立即检出 stale: true
       const shiftedPath = join(dir, mapperPath);
       const currentText = readFileSync(shiftedPath, "utf8");
       writeFileSync(shiftedPath, currentText.replace("t_order", "t_order_v2"), "utf8");
-      const [staleSlice] = svc.getMethodSources([symSelectByNo]);
+      const [staleSlice] = svc.getNodes([symSelectByNo], "full").blocks;
       assert.equal(staleSlice.stale, true);
     } finally {
       store.close();
@@ -145,13 +145,13 @@ test(
       true,
     );
 
-    const store = new MethodGraphStore(":memory:");
+    const store = new BlockGraphStore(":memory:");
     try {
       store.rebuildStaticGraph(graph);
-      const svc = new MethodGraphQueryService(store, bizeduSource);
-      const [ifaceSlice] = svc.getMethodSources([bodyless[0].blockId]);
+      const svc = new BlockGraphQueryService(store, bizeduSource);
+      const [ifaceSlice] = svc.getNodes([bodyless[0].blockId], "full").blocks;
       assert.equal(ifaceSlice.stale, false);
-      assert.ok(ifaceSlice.numberedSource && ifaceSlice.numberedSource.length > 0);
+      assert.deepEqual(ifaceSlice.ranges, bodyless[0].ranges);
     } finally {
       store.close();
     }

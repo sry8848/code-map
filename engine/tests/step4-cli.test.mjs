@@ -16,11 +16,11 @@ test("Step 4 CLI error handling: rejects missing args and uninitialized DB clean
 
     errLogs.length = 0;
     const codeNoDb = runCli(
-      ["find", "--project", tempDir, "--query", "foo"],
+      ["search", "--project", tempDir, "--query", "foo"],
       { stderr: (s) => errLogs.push(s) },
     );
     assert.equal(codeNoDb, 1);
-    assert.match(errLogs[0], /Run the "rebuild" command first/);
+    assert.match(errLogs[0], /Run the "index" command first/);
     // 确保查询失败不会在磁盘上误创建空数据库
     assert.equal(existsSync(join(tempDir, ".code-map", "blocks.sqlite")), false);
   } finally {
@@ -32,7 +32,7 @@ const bizeduIndex = process.env.CODE_MAP_BIZEDU_INDEX ?? "D:\\bizedu\\BizEdu-ser
 const bizeduSource = process.env.CODE_MAP_BIZEDU_SOURCE ?? "D:\\bizedu\\BizEdu-server";
 
 test(
-  "Step 4 CLI end-to-end subprocess: rebuild -> find -> subgraph -> source on BizEdu",
+  "Step 4 CLI end-to-end subprocess: index -> search -> subgraph -> node on BizEdu",
   { skip: !existsSync(bizeduIndex) || !existsSync(bizeduSource) },
   () => {
     const tempDir = mkdtempSync(join(tmpdir(), "codemap-cli-e2e-"));
@@ -47,9 +47,9 @@ test(
     };
 
     try {
-      // 1. rebuild
-      const rebuildRes = execCliJson([
-        "rebuild",
+      // 1. 写入静态底图。
+      const indexed = execCliJson([
+        "index",
         "--project",
         bizeduSource,
         "--scip",
@@ -57,13 +57,14 @@ test(
         "--db",
         dbPath,
       ]);
-      assert.equal(rebuildRes.stats.blocks, 302);
-      assert.equal(rebuildRes.stats.implEdges, 20);
-      assert.equal(rebuildRes.skippedMissingFiles.length, 4);
+      assert.equal(indexed.mode, "full-replacement");
+      assert.equal(indexed.stats.blocks, 302);
+      assert.equal(indexed.stats.implEdges, 20);
+      assert.equal(indexed.skippedMissingFiles.length, 4);
 
-      // 2. find
-      const findRes = execCliJson([
-        "find",
+      // 2. 按入口路由找到完整 ID。
+      const searchRes = execCliJson([
+        "search",
         "--project",
         bizeduSource,
         "--db",
@@ -71,8 +72,8 @@ test(
         "--query",
         "/mobile/home",
       ]);
-      assert.equal(findRes.length, 1);
-      assert.equal(findRes[0].name, "mobileHome");
+      assert.equal(searchRes.blocks.length, 1);
+      assert.equal(searchRes.blocks[0].name, "mobileHome");
 
       // 3. subgraph
       const subRes = execCliJson([
@@ -81,8 +82,9 @@ test(
         bizeduSource,
         "--db",
         dbPath,
-        "--method",
-        "CmsPortalController#mobileHome",
+        "--id",
+        searchRes.blocks[0].blockId,
+        "--direction", "down",
         "--depth",
         "4",
       ]);
@@ -90,23 +92,16 @@ test(
       assert.equal(subRes.implEdges.length, 4);
       assert.equal(subRes.callEdges.length, 7);
 
-      // 4. source (支持一次传多个 --method)
-      const srcRes = execCliJson([
-        "source",
-        "--project",
-        bizeduSource,
-        "--db",
-        dbPath,
-        "--method",
-        "CmsPortalController#mobileHome",
-        "--method",
-        "CmsChannelServiceImpl#tree",
+      // 4. 使用子图里的完整 ID 批量读取节点。
+      const [tree] = subRes.blocks.filter(({ blockId }) => blockId.includes("CmsChannelServiceImpl#tree"));
+      const { blocks } = execCliJson([
+        "node", "--project", bizeduSource, "--db", dbPath, "--view", "full",
+        "--id", searchRes.blocks[0].blockId, "--id", tree.blockId,
       ]);
-      assert.equal(srcRes.length, 2);
-      assert.equal(srcRes[0].stale, false);
-      assert.equal(srcRes[1].stale, false);
-      assert.match(srcRes[0].numberedSource, /116:.*@GetMapping/);
-      assert.match(srcRes[1].numberedSource, /31:.*return makeTree\(all\);/);
+      assert.equal(blocks.length, 2);
+      assert.ok(blocks.every(({ stale }) => !stale));
+      assert.equal(blocks[0].ranges[0].startLine, 115);
+      assert.equal(blocks[1].calls[0].line, 31);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

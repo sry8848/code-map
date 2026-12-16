@@ -1,14 +1,14 @@
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import type { BlockNode } from "../contracts/block-graph.js";
-import type { MethodExplanation, MethodExplanationStep } from "../explain/explain-service.js";
+import type { BlockExplanation, BlockExplanationStep } from "../explain/explain-service.js";
 
 // 缓存相对于各段的偏移，文件中间的方法增删行后仍能定位后续步骤。
-type CachedStep = Omit<MethodExplanationStep, "startLine" | "endLine"> & (
+type CachedStep = Omit<BlockExplanationStep, "startLine" | "endLine"> & (
   | { rangeIndex: number; startOffset: number; endOffset: number }
   | { rangeIndex?: undefined }
 );
 
-export type CachedExplanation = Omit<MethodExplanation, "steps"> & { steps: CachedStep[] };
+export type CachedExplanation = Omit<BlockExplanation, "steps"> & { steps: CachedStep[] };
 
 export const blocks = sqliteTable("blocks", {
   blockId: text("block_id").primaryKey(),

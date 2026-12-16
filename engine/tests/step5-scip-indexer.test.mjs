@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   generateScipIndex,
-  MethodGraphStore,
+  BlockGraphStore,
   resolveDefaultDbPath,
   getLanguageAnalyzer,
   resolveDefaultScipPath,
@@ -21,7 +21,7 @@ test("Step 5 multi-language registry: rejects unsupported language cleanly", () 
   const tempDir = mkdtempSync(join(tmpdir(), "codemap-lang-err-"));
   try {
     const errLogs = [];
-    const exitCode = runCli(["rebuild", "--project", tempDir, "--lang", "python"], {
+    const exitCode = runCli(["index", "--project", tempDir, "--lang", "python"], {
       stderr: (s) => errLogs.push(s),
     });
     assert.equal(exitCode, 1);
@@ -149,7 +149,7 @@ public class OrderController {
     let mixedCode;
     const mixedOut = [];
     try {
-      rebuildCode = runCli(["rebuild", "--project", projectDir], {
+      rebuildCode = runCli(["index", "--project", projectDir], {
         stdout: (s) => outLogs.push(s),
         stderr: (s) => errLogs.push(s),
       });
@@ -159,7 +159,7 @@ public class OrderController {
       mkdirSync(apiDir);
       writeFileSync(join(apiDir, "package.json"), '{"name":"mini-api","version":"1.0.0"}');
       writeFileSync(join(apiDir, "index.ts"), "export function start() {}\nstart();\n");
-      mixedCode = runCli(["rebuild", "--project", root, "--module", "java:server", "--module", "typescript:api"], {
+      mixedCode = runCli(["index", "--project", root, "--module", "java:server", "--module", "typescript:api"], {
         stdout: (line) => mixedOut.push(line),
         stderr: (line) => errLogs.push(line),
       });
@@ -180,6 +180,9 @@ public class OrderController {
     assert.equal(rebuildRes.stats.implEdges, 1);
     assert.equal(rebuildRes.stats.callEdges, 2);
 
+    const controller = new BlockGraphStore(resolveDefaultDbPath(projectDir));
+    const [entry] = controller.findBlocks("OrderController#create");
+    controller.close();
     // 2. 验证从 Controller 穿透接口到 ServiceImpl 再到内部私有方法的完整子图
     outLogs.length = 0;
     const subCode = runCli(
@@ -187,8 +190,8 @@ public class OrderController {
         "subgraph",
         "--project",
         projectDir,
-        "--method",
-        "OrderController#create",
+        "--id",
+        entry.blockId,
         "--depth",
         "3",
       ],
@@ -208,19 +211,19 @@ public class OrderController {
     // 3. 验证源码切片新鲜度
     outLogs.length = 0;
     const srcCode = runCli(
-      ["source", "--project", projectDir, "--method", "OrderController#create"],
+      ["node", "--project", projectDir, "--id", entry.blockId, "--view", "full"],
       { stdout: (s) => outLogs.push(s), stderr: (s) => errLogs.push(s) },
     );
     assert.equal(srcCode, 0);
     const srcRes = JSON.parse(outLogs.join("\n"));
-    assert.equal(srcRes[0].stale, false);
-    assert.match(srcRes[0].numberedSource, /return orderService\.placeOrder\(item\);/);
+    assert.equal(srcRes.blocks[0].stale, false);
+    assert.equal(srcRes.blocks[0].calls.length, 1);
     // 4. 混合库中可同时定位两种语言，Java 路径带模块前缀。
     assert.equal(mixedCode, 0, errLogs.join("\n"));
     assert.equal(JSON.parse(mixedOut[0]).stats.blocks, 7);
-    const mixed = new MethodGraphStore(resolveDefaultDbPath(root));
+    const mixed = new BlockGraphStore(resolveDefaultDbPath(root));
     try {
-      const blockId = srcRes[0].method.blockId;
+      const blockId = srcRes.blocks[0].blockId;
       assert.equal(mixed.getBlockById(blockId).filePath, "server/src/main/java/com/example/order/OrderController.java");
       const code = mixed.getBlockById("code:api/index.ts");
       assert.equal(code.kind, "code");
