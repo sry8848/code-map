@@ -1,117 +1,214 @@
 import Panzoom from '@panzoom/panzoom';
 import {
+  buildInterfaceRenderCallId,
+  renderFile,
+  renderNodeHeader,
+} from './block-view.js';
+import {
   applyCallLineFocus,
   clearCallLines,
   drawCallLines,
 } from './call-lines.js';
 import { mapData } from './map-data.js';
 import { orderSiblingIds } from './route-layout.js';
+import { createSourcePanel } from './source-panel.js';
 import './styles.css';
 
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 2.4;
 const ZOOM_STEP = 1.2;
-const CALL_KIND_LABELS = { certain: '确定调用', conditional: '条件调用', bridge: '解耦触发' };
+const DRAG_CLICK_THRESHOLD_PX = 5;
+const HIGHLIGHT_DURATION_MS = 1400;
 
+/** 画布视口、错误提示栏与源码侧栏根元素。 */
 const app = document.querySelector('#app');
 const errorPanel = document.querySelector('#error-panel');
-const methodById = new Map(
-  mapData.methods.map((method) => [method.id, method]),
-);
-const callsBySourceMethodId = groupBy(mapData.calls, (call) => call.sourceMethodId);
-const runtimeErrors = { lines: null, panzoom: null };
+const sourcePanelElement = document.querySelector('#source-panel');
 
+/** 基于后端 MapData 建立的只读查询索引。 */
+const blockById = new Map(mapData.blocks.map((block) => [block.blockId, block]));
+const fileById = new Map(mapData.files.map((file) => [file.id, file]));
+const blocksByFileId = groupBy(mapData.blocks, (block) => block.fileId);
+const callsBySourceStepId = groupBy(mapData.calls, (call) => call.sourceStepId);
+const filesByDirectoryId = groupBy(mapData.files, (file) => file.directoryId);
+const directoriesByParentId = groupBy(mapData.directories, (directory) => directory.parentId);
+
+/** 运行期状态：缩放实例、重绘帧、聚焦状态、跳转栈和拖拽判别坐标。 */
+const runtimeErrors = { lines: null, panzoom: null };
+const navigationStack = [];
 let panzoomInstance = null;
 let redrawFrame = null;
 let lineFocus = null;
-const navigationStack = [];
+let pointerDownPoint = null;
+let activeHighlightTimer = null;
+let activeHighlightElement = null;
 
+// 1. 初始化页面标题、描述与全局源码侧栏。
 document.title = mapData.meta.title;
 document.querySelector('#map-title').textContent = mapData.meta.title;
-const subtitle = document.querySelector('#map-subtitle');
-subtitle.textContent = mapData.meta.subtitle ?? '';
-subtitle.hidden = !mapData.meta.subtitle;
+const descriptionElement = document.querySelector('#map-description');
+descriptionElement.textContent = mapData.meta.description ?? '';
+descriptionElement.hidden = !mapData.meta.description;
 
+const sourcePanel = createSourcePanel(sourcePanelElement, {
+  onVisibilityChange: () => {
+    syncSourceOpenButtons();
+    requestRedraw();
+  },
+});
+
+// 2. 渲染目录树和 SVG 连线层并挂载到画布。
 const canvas = createElement('section', 'panzoom-content');
 const callSvg = createCallSvg();
 const codeTree = renderCodeTree();
 canvas.append(callSvg, codeTree);
 app.replaceChildren(canvas);
 
-bindMethodInteraction();
+// 3. 绑定块展开、调用跳转、线聚焦、源码侧栏和画布缩放事件。
+bindBlockInteraction();
 bindCallNavigation();
 bindLineFocusControls();
-document.addEventListener('keydown', handleJumpBack);
+bindSourcePanelTriggers();
+document.addEventListener('keydown', handleEscapeKey);
 requestRedraw();
 initializePanzoom();
 
 window.addEventListener('resize', requestRedraw);
 document.fonts?.ready.then(requestRedraw);
 
-/** 将 MapData 的目录、文件和方法渲染为列序固定的目录树。 */
+/**
+ * 将后端输出的真实目录树压缩后渲染为固定列序的画布结构。
+ *
+ * @returns {HTMLElement} 根目录 DOM 节点。
+ */
 function renderCodeTree() {
-  // 1. 建立目录、文件和方法的索引，从根目录开始组装子树。
-  const childrenByParentId = groupBy(mapData.directories, (directory) => directory.parentId);
-  const filesByDirectoryId = groupBy(mapData.files, (file) => file.directoryId);
-  const methodsByFileId = groupBy(mapData.methods, (method) => method.fileId);
-
-  function buildNode(directory) {
-    const files = filesByDirectoryId.get(directory.id) ?? [];
-    const children = (childrenByParentId.get(directory.id) ?? []).map(buildNode);
-    const directMethods = files.flatMap((file) => methodsByFileId.get(file.id));
-    return {
-      directory,
-      files,
-      children,
-      methodIds: directMethods.map(({ id }) => id).concat(children.flatMap((child) => child.methodIds)),
-      entryCount: directMethods.filter(({ defaultExpanded }) => defaultExpanded).length
-        + children.reduce((count, child) => count + child.entryCount, 0),
-    };
+  // 1. 先按父子关系组装完整树，再压缩无直属文件且无独立说明的连续单子目录。
+  const [rawRoot] = directoriesByParentId.get(null) ?? [];
+  if (!rawRoot) {
+    throw new Error('MapData 缺少根目录节点');
   }
+  const compressedRoot = compressDirectoryNode(buildDirectoryNode(rawRoot));
 
-  // 2. 渲染时排列各层子目录。折叠卡片只触发走线测量。
-  const [root] = childrenByParentId.get(null);
-  return renderDirectory(buildNode(root), 0, methodsByFileId);
+  // 2. 从压缩后的根节点开始递归渲染，并传入内部块渲染上下文。
+  const renderContext = {
+    blockById,
+    fileById,
+    callsBySourceStepId,
+    onLayoutChange: requestRedraw,
+  };
+  return renderDirectory(compressedRoot, 0, renderContext);
 }
 
-/** 按同层子树间的调用方向排列节点，供目录的首次渲染使用。 */
+/**
+ * 递归构造目录树节点，汇总子树内的内部块 ID 与入口数量。
+ *
+ * @param {{ id: string, name: string, path: string, description?: string }} directory 原始目录记录。
+ * @returns {object} 带统计信息的目录节点。
+ */
+function buildDirectoryNode(directory) {
+  const files = filesByDirectoryId.get(directory.id) ?? [];
+  const children = (directoriesByParentId.get(directory.id) ?? []).map(buildDirectoryNode);
+  const directBlocks = files.flatMap((file) => blocksByFileId.get(file.id) ?? []);
+  return {
+    id: directory.id,
+    name: directory.name,
+    path: directory.path,
+    description: directory.description,
+    files,
+    children,
+    blockIds: directBlocks
+      .map(({ blockId }) => blockId)
+      .concat(children.flatMap((child) => child.blockIds)),
+    // 入口统计严格读取 entry 字段，与卡片初始是否展开解耦。
+    entryCount: directBlocks.filter(({ entry }) => entry).length
+      + children.reduce((count, child) => count + child.entryCount, 0),
+  };
+}
+
+/**
+ * 在不修改原始 MapData 的前提下，合并连续单子目录以减少无效空框。
+ *
+ * @param {object} node 目录树节点。
+ * @returns {object} 压缩后的目录树节点。
+ */
+function compressDirectoryNode(node) {
+  // 1. 自底向上先压缩全部子目录。
+  let current = {
+    ...node,
+    children: node.children.map(compressDirectoryNode),
+  };
+
+  // 2. 当前目录既无直属文件、也无独立业务说明、且仅有一个子目录时合并展示。
+  while (current.files.length === 0 && current.children.length === 1 && !current.description) {
+    const [onlyChild] = current.children;
+    const mergedName = current.name === '.' ? onlyChild.name : `${current.name}/${onlyChild.name}`;
+    current = {
+      ...onlyChild,
+      name: mergedName,
+    };
+  }
+  return current;
+}
+
+/**
+ * 按同层子树间的全部调用方向排列兄弟目录，保持列序稳定不随折叠跳动。
+ *
+ * @param {Array<object>} children 同层目录节点。
+ * @returns {Array<object>} 从左到右排好序的目录节点。
+ */
 function orderDirectoryChildren(children) {
   if (children.length < 2) return children;
 
-  // 1. 将每个方法映射到当前层包含它的目录。
-  const childById = new Map(children.map((child) => [child.directory.id, child]));
-  const childIdByMethodId = new Map();
+  // 1. 建立每个内部块到所属同层目录的映射，并记录各目录入口数。
+  const childById = new Map(children.map((child) => [child.id, child]));
+  const childIdByBlockId = new Map();
   const entryCounts = new Map();
-  for (const { directory, methodIds, entryCount } of children) {
-    entryCounts.set(directory.id, entryCount);
-    methodIds.forEach((id) => childIdByMethodId.set(id, directory.id));
+  for (const { id, blockIds, entryCount } of children) {
+    entryCounts.set(id, entryCount);
+    blockIds.forEach((blockId) => childIdByBlockId.set(blockId, id));
   }
 
-  // 2. 将方法间调用转换为同层目录间的边。
+  // 2. 将普通调用和多实现接口的全部目标映射为目录间的方向边。
   const edges = [];
-  for (const { sourceMethodId, targetMethodId } of mapData.calls) {
-    const from = childIdByMethodId.get(sourceMethodId);
-    const to = childIdByMethodId.get(targetMethodId);
-    if (from && to && from !== to) edges.push({ from, to });
+  for (const call of mapData.calls) {
+    const from = childIdByBlockId.get(call.sourceBlockId);
+    if (!from) continue;
+    const targetIds = call.target.kind === 'interface'
+      ? call.target.implementationBlockIds
+      : [call.target.blockId];
+    for (const targetBlockId of targetIds) {
+      const to = childIdByBlockId.get(targetBlockId);
+      if (to && from !== to) edges.push({ from, to });
+    }
   }
   return orderSiblingIds([...childById.keys()], edges, entryCounts)
     .map((id) => childById.get(id));
 }
 
-/** 递归渲染一个目录框，并标记承载文件的最内层列。 */
-function renderDirectory(node, depth, methodsByFileId) {
-  // 1. 渲染目录标题和直属文件。
-  const { directory, files, children } = node;
+/**
+ * 递归渲染目录框，并标记承载文件的最内层走线列。
+ *
+ * @param {object} node 压缩后的目录节点。
+ * @param {number} depth 目录深度，0 表示顶层目录。
+ * @param {object} renderContext 内部块渲染上下文。
+ * @returns {HTMLElement} 目录容器元素。
+ */
+function renderDirectory(node, depth, renderContext) {
+  // 1. 渲染目录头和当前目录下的直属文件。
+  const { id, name, description, files, children } = node;
   const isRoot = depth === 0;
   const container = createElement('section', `directory ${isRoot ? 'directory--root' : 'directory--child'}`);
-  container.dataset.directoryId = directory.id;
+  container.dataset.directoryId = id;
   container.dataset.depth = String(depth);
   if (!isRoot && depth % 2 === 0) container.classList.add('directory--alternate');
-  container.append(renderNodeHeader(isRoot ? '顶层目录' : '目录', directory.name, directory.description));
-  const fileList = createElement('div', 'file-list');
-  files.forEach((file) => fileList.append(renderFile(file, methodsByFileId.get(file.id))));
+  container.append(renderNodeHeader(isRoot ? '顶层目录' : '目录', name, description));
 
-  // 2. 叶子目录直接承载文件，混合目录的直属文件放在子目录旁边。
+  const fileList = createElement('div', 'file-list');
+  files.forEach((file) => {
+    fileList.append(renderFile(file, blocksByFileId.get(file.id) ?? [], renderContext));
+  });
+
+  // 2. 非根叶子目录直接作为走线列；根框或混合目录通过 directory-children 并排组织列。
   if (children.length === 0 && !isRoot) {
     container.dataset.laneColumn = '';
     container.append(fileList);
@@ -126,165 +223,17 @@ function renderDirectory(node, depth, methodsByFileId) {
     branches.append(fileList);
   }
   for (const child of orderDirectoryChildren(children)) {
-    branches.append(renderDirectory(child, depth + 1, methodsByFileId));
+    branches.append(renderDirectory(child, depth + 1, renderContext));
   }
   container.append(branches);
   return container;
 }
 
-function renderFile(file, fileMethods) {
-  const container = createElement('article', 'file-node');
-  container.dataset.fileId = file.id;
-  container.append(renderNodeHeader('文件', file.name, file.description));
-
-  const methods = createElement('div', 'method-list');
-  [...fileMethods]
-    .sort((left, right) => left.source.startLine - right.source.startLine)
-    .forEach((method) => methods.append(renderMethod(method)));
-  container.append(methods);
-  return container;
-}
-
-function renderMethod(method) {
-  const details = createElement(
-    'details',
-    `method-card panzoom-exclude${method.compact ? ' method-card--compact' : ''}`,
-  );
-  details.dataset.methodId = method.id;
-  details.open = Boolean(method.defaultExpanded);
-
-  const summary = createElement('summary', 'method-summary panzoom-exclude');
-  summary.dataset.methodTarget = '';
-  const shortName = createElement('code', 'method-signature', `${method.name}()`);
-  shortName.title = method.signature;
-  summary.append(shortName, createElement('span', 'method-meaning', method.meaning));
-
-  const body = createElement('div', 'method-body');
-  body.append(renderLineFocusControls(method));
-  body.append(renderIoSection('输入', method.input), renderIoSection('输出', method.output));
-
-  const logic = createElement('section', 'logic-section');
-  logic.append(createElement('h4', 'detail-title', '按真实执行顺序'));
-  method.steps.forEach((step) => logic.append(renderStep(method, step)));
-  body.append(logic);
-
-  const source = createElement('p', 'source-location');
-  source.append(
-    createElement('span', 'detail-label', '源码'),
-    createElement(
-      'code',
-      '',
-      `${method.source.path}:${method.source.startLine}-${method.source.endLine}`,
-    ),
-  );
-  body.append(source);
-  details.append(summary, body);
-  return details;
-}
-
-function renderLineFocusControls(method) {
-  const controls = createElement('div', 'line-focus-controls panzoom-exclude');
-  for (const [direction, label] of [
-    ['incoming', '查看入线'],
-    ['outgoing', '查看出线'],
-  ]) {
-    const button = createElement('button', 'line-focus-button panzoom-exclude', label);
-    button.type = 'button';
-    button.dataset.focusMethodId = method.id;
-    button.dataset.focusDirection = direction;
-    button.setAttribute('aria-pressed', 'false');
-    controls.append(button);
-  }
-  return controls;
-}
-
-/** 为输入或输出创建可折叠的概要和字段列表。 */
-function renderIoSection(label, io) {
-  const section = createElement('details', 'io-section panzoom-exclude');
-  section.append(createElement('summary', 'io-toggle panzoom-exclude', label));
-  const content = createElement('div', 'io-content');
-  content.append(createElement('p', 'io-summary', io.summary));
-  if (io.items?.length) {
-    content.append(renderIoFieldList(io.items));
-  }
-  section.append(content);
-  section.addEventListener('toggle', requestRedraw);
-  return section;
-}
-
-/** 渲染一层字段，保留 MapData 中的字段顺序和子字段结构。 */
-function renderIoFieldList(fields, nested = false) {
-  const list = createElement('ul', nested ? 'field-children' : 'field-list');
-  for (const field of fields) {
-    const item = createElement('li', 'field-row');
-    const summary = createElement('div', 'field-summary');
-    summary.append(createElement('code', 'field-name', field.name));
-    if (field.type) summary.append(createElement('code', 'field-type', field.type));
-    summary.append(createElement('span', 'field-description', field.desc));
-    item.append(summary);
-    if (field.fields?.length) item.append(renderIoFieldList(field.fields, true));
-    list.append(item);
-  }
-  return list;
-}
-
-function renderStep(method, step) {
-  const container = createElement(
-    'article',
-    `logic-step logic-step--${step.tone} panzoom-exclude`,
-  );
-  container.dataset.stepId = step.id;
-  container.dataset.tone = step.tone;
-  container.append(createElement('p', 'logic-text', step.text));
-
-  const calls = (callsBySourceMethodId.get(method.id) ?? [])
-    .filter((call) => call.sourceStepId === step.id);
-  if (calls.length > 0) {
-    const callList = createElement('ul', 'step-call-list');
-    calls.forEach((call) => {
-      const target = methodById.get(call.targetMethodId);
-      const item = createElement('li');
-      item.dataset.callId = call.id;
-      const targetButton = createElement(
-        'button',
-        'call-target panzoom-exclude',
-        `${target.name}()`,
-      );
-      targetButton.type = 'button';
-      targetButton.dataset.targetMethodId = target.id;
-      targetButton.title = target.signature;
-      item.append(
-        createElement(
-          'span',
-          `call-kind call-kind--${call.kind}`,
-          call.tag || CALL_KIND_LABELS[call.kind],
-        ),
-        targetButton,
-        createElement('span', 'call-label', `：${call.label}`),
-      );
-      callList.append(item);
-    });
-    container.append(callList);
-  }
-  return container;
-}
-
-function renderNodeHeader(type, name, description) {
-  const header = createElement('header', 'node-header');
-  const title = createElement('div', 'node-title-row');
-  title.append(
-    createElement('span', 'node-type', type),
-    createElement('code', 'node-name', name),
-  );
-  header.append(title);
-  if (description) header.append(createElement('p', 'node-description', description));
-  return header;
-}
-
-function bindMethodInteraction() {
-  codeTree.querySelectorAll('[data-method-id]').forEach((details) => {
+/** 绑定内部块折叠/展开事件，同步清理失效聚焦并触发连线重绘。 */
+function bindBlockInteraction() {
+  codeTree.querySelectorAll('[data-block-id]').forEach((details) => {
     details.addEventListener('toggle', () => {
-      if (!details.open && lineFocus?.methodId === details.dataset.methodId) {
+      if (!details.open && lineFocus?.blockId === details.dataset.blockId) {
         lineFocus = null;
       }
       requestRedraw();
@@ -292,14 +241,15 @@ function bindMethodInteraction() {
   });
 }
 
+/** 绑定“查看入线 / 查看出线”聚焦切换按钮。 */
 function bindLineFocusControls() {
-  codeTree.querySelectorAll('[data-focus-method-id]').forEach((button) => {
+  codeTree.querySelectorAll('[data-focus-block-id]').forEach((button) => {
     button.addEventListener('click', () => {
       const nextFocus = {
-        methodId: button.dataset.focusMethodId,
+        blockId: button.dataset.focusBlockId,
         direction: button.dataset.focusDirection,
       };
-      lineFocus = lineFocus?.methodId === nextFocus.methodId
+      lineFocus = lineFocus?.blockId === nextFocus.blockId
         && lineFocus.direction === nextFocus.direction
         ? null
         : nextFocus;
@@ -310,72 +260,203 @@ function bindLineFocusControls() {
   });
 }
 
-function bindCallNavigation() {
-  codeTree.querySelectorAll('[data-target-method-id]').forEach((button) => {
+/** 绑定卡片底栏的“查看源码”按钮。 */
+function bindSourcePanelTriggers() {
+  codeTree.querySelectorAll('[data-open-source-block-id]').forEach((button) => {
     button.addEventListener('click', () => {
-      const source = button.closest('[data-method-id]');
-      const target = findByData(codeTree, 'methodId', button.dataset.targetMethodId);
-      if (!source || !target) return;
-      navigationStack.push({
-        returnMethodId: source.dataset.methodId,
-        openedTargetMethodId: target.dataset.methodId,
-        openedTargetWasOpen: target.open,
+      const block = blockById.get(button.dataset.openSourceBlockId);
+      if (!block) return;
+      sourcePanel.openBlock(block);
+      syncSourceOpenButtons();
+    });
+  });
+}
+
+/** 同步所有“查看源码”按钮的激活状态。 */
+function syncSourceOpenButtons() {
+  const activeId = sourcePanel.getActiveBlockId();
+  codeTree.querySelectorAll('[data-open-source-block-id]').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.openSourceBlockId === activeId));
+  });
+}
+
+/** 绑定调用名称正向跳转、线身正向跳转以及箭头反向跳转。 */
+function bindCallNavigation() {
+  // 1. 在捕获阶段记录画布按下位置，避免拖动画布松手时误触 SVG 连线跳转。
+  // Panzoom 在子元素 canvas 上会调用 stopPropagation()，必须用捕获阶段才能收到按下事件。
+  app.addEventListener('pointerdown', (event) => {
+    pointerDownPoint = { x: event.clientX, y: event.clientY };
+  }, { capture: true });
+
+  // 2. 点击步骤中的普通调用名或展开后的接口实现名，正向跳转到目标块标题。
+  codeTree.querySelectorAll('[data-target-block-id]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const sourceBlock = button.closest('[data-block-id]');
+      const sourceStep = button.closest('[data-step-id]');
+      const sourceCall = button.closest('[data-call-id]');
+      if (!sourceBlock) return;
+      jumpToTargetBlock({
+        sourceBlockId: sourceBlock.dataset.blockId,
+        sourceStepId: sourceStep?.dataset.stepId ?? null,
+        sourceCallId: sourceCall?.dataset.callId ?? null,
+        targetBlockId: button.dataset.targetBlockId,
       });
-      target.open = true;
-      requestRedraw();
-      focusMethod(target);
     });
   });
 
+  // 3. 点击 SVG 箭头反向追溯来源步骤，点击线身热区正向跳转到目标块。
   callSvg.addEventListener('click', (event) => {
+    const dragged = isDragGesture(event);
+    pointerDownPoint = null;
+    if (dragged) return;
+
     const clickedArrow = event.target.closest('[data-call-arrow]');
-    if (!clickedArrow) return;
-    const arrow = [...callSvg.querySelectorAll('[data-call-arrow]')]
-      .reduce((nearest, candidate) => {
-        const rect = candidate.getBoundingClientRect();
-        const distance = Math.hypot(
-          event.clientX - (rect.left + rect.width / 2),
-          event.clientY - (rect.top + rect.height / 2),
-        );
-        return !nearest || distance < nearest.distance
-          ? { element: candidate, distance }
-          : nearest;
-      }, null).element;
-    const source = findByData(codeTree, 'methodId', arrow.dataset.sourceMethodId);
-    const target = findByData(codeTree, 'methodId', arrow.dataset.targetMethodId);
-    if (!source || !target) return;
-    navigationStack.push({
-      returnMethodId: target.dataset.methodId,
-      openedTargetMethodId: null,
-      openedTargetWasOpen: null,
+    if (clickedArrow) {
+      const arrow = findNearestArrow(event.clientX, event.clientY) ?? clickedArrow;
+      jumpToSourceStep({
+        sourceBlockId: arrow.dataset.sourceBlockId,
+        sourceStepId: arrow.dataset.sourceStepId,
+        sourceCallId: arrow.dataset.callId,
+        targetBlockId: arrow.dataset.targetBlockId,
+      });
+      return;
+    }
+
+    const clickedLine = event.target.closest('[data-call-line-hit]');
+    if (!clickedLine) return;
+    jumpToTargetBlock({
+      sourceBlockId: clickedLine.dataset.sourceBlockId,
+      sourceStepId: clickedLine.dataset.sourceStepId,
+      sourceCallId: clickedLine.dataset.callId,
+      targetBlockId: clickedLine.dataset.targetBlockId,
     });
-    focusMethod(source);
   });
 }
 
-function handleJumpBack(event) {
-  if (event.key !== 'Escape' || navigationStack.length === 0) return;
-  event.preventDefault();
-  const jump = navigationStack.pop();
-  const returnMethod = findByData(codeTree, 'methodId', jump.returnMethodId);
-  if (!returnMethod) return;
-  if (jump.openedTargetMethodId) {
-    const openedTarget = findByData(codeTree, 'methodId', jump.openedTargetMethodId);
-    returnMethod.open = true;
-    if (openedTarget && !jump.openedTargetWasOpen) openedTarget.open = false;
-    requestRedraw();
+/**
+ * 正向跳转到目标内部块：记录来源步骤、展开目标并优先定位目标标题。
+ *
+ * @param {{ sourceBlockId: string, sourceStepId: string | null, sourceCallId: string | null, targetBlockId: string }} jump 跳转上下文。
+ */
+function jumpToTargetBlock({ sourceBlockId, sourceStepId, sourceCallId, targetBlockId }) {
+  const targetBlock = findByData(codeTree, 'blockId', targetBlockId);
+  if (!targetBlock) return;
+
+  navigationStack.push({
+    returnBlockId: sourceBlockId,
+    returnStepId: sourceStepId,
+    returnCallId: sourceCallId,
+    openedTargetBlockId: targetBlockId,
+    openedTargetWasOpen: targetBlock.open,
+  });
+
+  targetBlock.open = true;
+  requestRedraw();
+  const targetHeader = targetBlock.querySelector('[data-block-target]') ?? targetBlock;
+  focusElement(targetHeader, targetHeader, targetHeader);
+}
+
+/**
+ * 反向跳转到来源调用步骤：优先定位到具体调用行并短暂高亮。
+ *
+ * @param {{ sourceBlockId: string, sourceStepId: string | null, sourceCallId: string | null, targetBlockId: string }} jump 反向追溯上下文。
+ */
+function jumpToSourceStep({ sourceBlockId, sourceStepId, sourceCallId, targetBlockId }) {
+  const sourceBlock = findByData(codeTree, 'blockId', sourceBlockId);
+  if (!sourceBlock) return;
+
+  navigationStack.push({
+    returnBlockId: targetBlockId,
+    returnStepId: null,
+    returnCallId: null,
+    openedTargetBlockId: null,
+    openedTargetWasOpen: null,
+  });
+
+  sourceBlock.open = true;
+  const anchor = resolveBlockAnchor(sourceBlock, sourceStepId, sourceCallId);
+  requestRedraw();
+  focusElement(anchor.viewportTarget, anchor.highlightTarget, anchor.focusTarget);
+}
+
+/**
+ * 处理 Esc 快捷键：优先按导航栈返回上一次阅读位置，栈空时关闭源码侧栏。
+ *
+ * @param {KeyboardEvent} event 键盘事件。
+ */
+function handleEscapeKey(event) {
+  if (event.key !== 'Escape') return;
+
+  if (navigationStack.length > 0) {
+    event.preventDefault();
+    const jump = navigationStack.pop();
+    const returnBlock = findByData(codeTree, 'blockId', jump.returnBlockId);
+    if (!returnBlock) return;
+
+    if (jump.openedTargetBlockId) {
+      const openedTarget = findByData(codeTree, 'blockId', jump.openedTargetBlockId);
+      returnBlock.open = true;
+      if (openedTarget && !jump.openedTargetWasOpen) openedTarget.open = false;
+      requestRedraw();
+    }
+
+    const anchor = resolveBlockAnchor(returnBlock, jump.returnStepId, jump.returnCallId);
+    focusElement(anchor.viewportTarget, anchor.highlightTarget, anchor.focusTarget);
+    return;
   }
-  focusMethod(returnMethod);
+
+  if (sourcePanel.isOpen()) {
+    event.preventDefault();
+    sourcePanel.close();
+  }
 }
 
-function focusMethod(method) {
+/**
+ * 在内部块中定位最具体的返回锚点：优先调用行，其次步骤，最后块标题。
+ *
+ * @param {HTMLDetailsElement} blockElement 内部块卡片元素。
+ * @param {string | null} stepId 步骤 ID。
+ * @param {string | null} callId 调用绘制 ID。
+ * @returns {{ viewportTarget: Element, highlightTarget: Element, focusTarget: Element }} 视口、高亮和键盘焦点目标。
+ */
+function resolveBlockAnchor(blockElement, stepId, callId) {
+  const header = blockElement.querySelector('[data-block-target]') ?? blockElement;
+  const callItem = callId ? findByData(blockElement, 'callId', callId) : null;
+  if (callItem) {
+    // 若调用行位于折叠的多实现列表内，自动展开该接口列表以显示来源行。
+    const interfaceDetails = callItem.closest('[data-interface-call-id]');
+    if (interfaceDetails) interfaceDetails.open = true;
+    const focusButton = callItem.querySelector('.call-target') ?? header;
+    return { viewportTarget: callItem, highlightTarget: callItem, focusTarget: focusButton };
+  }
+
+  const stepElement = stepId ? findByData(blockElement, 'stepId', stepId) : null;
+  if (stepElement) {
+    return { viewportTarget: stepElement, highlightTarget: stepElement, focusTarget: header };
+  }
+
+  return { viewportTarget: header, highlightTarget: header, focusTarget: header };
+}
+
+/**
+ * 等待下一帧布局稳定后，将指定元素平滑移至视口中央并短暂高亮。
+ *
+ * @param {Element} viewportTarget 需要移入视口中心的元素。
+ * @param {Element} highlightTarget 需要高亮闪烁的元素。
+ * @param {Element} focusTarget 接收键盘焦点的元素。
+ */
+function focusElement(viewportTarget, highlightTarget, focusTarget) {
   requestAnimationFrame(() => {
-    centerMethod(method);
-    method.querySelector('summary').focus({ preventScroll: true });
+    centerElement(viewportTarget);
+    flashHighlight(highlightTarget);
+    if (focusTarget instanceof HTMLElement) {
+      focusTarget.focus({ preventScroll: true });
+    }
   });
 }
 
-function centerMethod(target) {
+/** 将目标元素中心移动到当前画布视口中心。 */
+function centerElement(target) {
   if (!panzoomInstance) {
     target.scrollIntoView({ block: 'center', inline: 'center' });
     return;
@@ -395,15 +476,32 @@ function centerMethod(target) {
   );
 }
 
+/** 为跳转落点添加短暂高亮，帮助用户快速锁定位置。 */
+function flashHighlight(element) {
+  if (activeHighlightElement) {
+    activeHighlightElement.classList.remove('is-jump-highlight');
+  }
+  if (activeHighlightTimer !== null) {
+    clearTimeout(activeHighlightTimer);
+  }
+  activeHighlightElement = element;
+  // 强制重排以确保连续跳转到同一元素时能重新播放高亮动画。
+  void element.getBoundingClientRect();
+  element.classList.add('is-jump-highlight');
+  activeHighlightTimer = setTimeout(() => {
+    element.classList.remove('is-jump-highlight');
+    activeHighlightElement = null;
+    activeHighlightTimer = null;
+  }, HIGHLIGHT_DURATION_MS);
+}
+
+/** 合并同一帧内的多次重绘请求，重新测量可见调用并刷新 SVG。 */
 function requestRedraw() {
   if (redrawFrame !== null) return;
   redrawFrame = requestAnimationFrame(() => {
     redrawFrame = null;
-    const expandedMethodIds = new Set(
-      [...codeTree.querySelectorAll('[data-method-id][open]')]
-        .map((details) => details.dataset.methodId),
-    );
-    if (expandedMethodIds.size === 0) {
+    const expandedBlockIds = getExpandedBlockIds();
+    if (expandedBlockIds.size === 0) {
       clearCallLines(callSvg, codeTree);
       lineFocus = null;
       updateLineFocusControls([]);
@@ -412,7 +510,7 @@ function requestRedraw() {
       return;
     }
 
-    const calls = getVisibleCalls(expandedMethodIds);
+    const calls = getVisibleCalls(expandedBlockIds);
     updateLineFocusControls(calls);
     try {
       drawCallLines(callSvg, codeTree, calls);
@@ -426,42 +524,113 @@ function requestRedraw() {
   });
 }
 
-function getVisibleCalls(expandedMethodIds = null) {
-  const visibleMethodIds = expandedMethodIds || new Set(
-    [...codeTree.querySelectorAll('[data-method-id][open]')]
-      .map((details) => details.dataset.methodId),
+/**
+ * 收集当前已展开内部块与已展开多实现接口对应的单目标绘制连线列表。
+ *
+ * @param {Set<string> | null} expandedBlockIds 已展开块 ID 集合，省略时现场查询 DOM。
+ * @returns {Array<{ id: string, sourceBlockId: string, sourceStepId: string, targetBlockId: string, kind: string, label: string }>} 可见连线列表。
+ */
+function getVisibleCalls(expandedBlockIds = null) {
+  const openBlocks = expandedBlockIds ?? getExpandedBlockIds();
+  const openInterfaces = new Set(
+    [...codeTree.querySelectorAll('[data-interface-call-id][open]')]
+      .map((details) => details.dataset.interfaceCallId),
   );
-  return mapData.calls
-    .filter((call) => visibleMethodIds.has(call.sourceMethodId));
+
+  // 将普通调用和展开的多实现接口统一扁平化为单起点到单终点的绘制线。
+  const visible = [];
+  for (const call of mapData.calls) {
+    if (!openBlocks.has(call.sourceBlockId)) continue;
+    if (call.target.kind === 'block') {
+      if (!blockById.has(call.target.blockId)) continue;
+      visible.push({
+        id: call.id,
+        sourceBlockId: call.sourceBlockId,
+        sourceStepId: call.sourceStepId,
+        targetBlockId: call.target.blockId,
+        kind: call.kind,
+        label: call.label,
+      });
+      continue;
+    }
+
+    if (!openInterfaces.has(call.id)) continue;
+    for (const implBlockId of call.target.implementationBlockIds) {
+      if (!blockById.has(implBlockId)) continue;
+      visible.push({
+        id: buildInterfaceRenderCallId(call.id, implBlockId),
+        sourceBlockId: call.sourceBlockId,
+        sourceStepId: call.sourceStepId,
+        targetBlockId: implBlockId,
+        kind: call.kind,
+        label: call.label,
+      });
+    }
+  }
+  return visible;
 }
 
+/** 读取当前处于展开状态的全部内部块 ID。 */
+function getExpandedBlockIds() {
+  return new Set(
+    [...codeTree.querySelectorAll('[data-block-id][open]')]
+      .map((details) => details.dataset.blockId),
+  );
+}
+
+/** 根据当前可见连线刷新各内部块的“查看入线 / 查看出线”可用状态与激活态。 */
 function updateLineFocusControls(calls) {
   if (lineFocus) {
-    const focusedMethod = findByData(codeTree, 'methodId', lineFocus.methodId);
-    const hasFocusedLine = focusedMethod?.open && calls.some((call) => (
+    const focusedBlock = findByData(codeTree, 'blockId', lineFocus.blockId);
+    const hasFocusedLine = focusedBlock?.open && calls.some((call) => (
       lineFocus.direction === 'incoming'
-        ? call.targetMethodId === lineFocus.methodId
-        : call.sourceMethodId === lineFocus.methodId
+        ? call.targetBlockId === lineFocus.blockId
+        : call.sourceBlockId === lineFocus.blockId
     ));
     if (!hasFocusedLine) lineFocus = null;
   }
 
-  codeTree.querySelectorAll('[data-focus-method-id]').forEach((button) => {
-    const methodId = button.dataset.focusMethodId;
+  codeTree.querySelectorAll('[data-focus-block-id]').forEach((button) => {
+    const blockId = button.dataset.focusBlockId;
     const direction = button.dataset.focusDirection;
     const available = calls.some((call) => (
       direction === 'incoming'
-        ? call.targetMethodId === methodId
-        : call.sourceMethodId === methodId
+        ? call.targetBlockId === blockId
+        : call.sourceBlockId === blockId
     ));
     button.disabled = !available;
     button.setAttribute(
       'aria-pressed',
-      String(lineFocus?.methodId === methodId && lineFocus.direction === direction),
+      String(lineFocus?.blockId === blockId && lineFocus.direction === direction),
     );
   });
 }
 
+/** 在多条入线箭头紧凑相邻时，返回离点击坐标最近的箭头热区。 */
+function findNearestArrow(clientX, clientY) {
+  return [...callSvg.querySelectorAll('[data-call-arrow]')]
+    .reduce((nearest, candidate) => {
+      const rect = candidate.getBoundingClientRect();
+      const distance = Math.hypot(
+        clientX - (rect.left + rect.width / 2),
+        clientY - (rect.top + rect.height / 2),
+      );
+      return !nearest || distance < nearest.distance
+        ? { element: candidate, distance }
+        : nearest;
+    }, null)?.element ?? null;
+}
+
+/** 判断本次点击是否属于拖动画布操作。 */
+function isDragGesture(event) {
+  if (!pointerDownPoint) return false;
+  return Math.hypot(
+    event.clientX - pointerDownPoint.x,
+    event.clientY - pointerDownPoint.y,
+  ) > DRAG_CLICK_THRESHOLD_PX;
+}
+
+/** 初始化 Panzoom 画布平移缩放与顶部缩放工具栏。 */
 function initializePanzoom() {
   const controls = ['zoom-in', 'zoom-out', 'reset-view']
     .map((id) => document.querySelector(`#${id}`));

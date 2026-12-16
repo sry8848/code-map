@@ -11,8 +11,14 @@ const TARGET_PORT_MARGIN = 6;
 const TARGET_PORT_GAP = 6;
 const DEFAULT_CORRIDOR_GAP = 160;
 
+/**
+ * 清除 SVG 图层中的全部调用线、点击热区与箭头，并重置动态布局间距。
+ *
+ * @param {SVGElement} svg 调用线 SVG 图层。
+ * @param {Element | null} root 目录树根节点，传入时同步清理动态间距。
+ */
 export function clearCallLines(svg, root = null) {
-  svg.querySelectorAll('[data-call-line], [data-call-arrow]')
+  svg.querySelectorAll('[data-call-line], [data-call-line-hit], [data-call-arrow]')
     .forEach((element) => element.remove());
   if (root) resetDynamicLayout(root);
 }
@@ -21,15 +27,15 @@ export function clearCallLines(svg, root = null) {
  * 只改变现有调用线的阅读焦点，不重新计算端口或通道。
  *
  * @param {SVGElement} svg 覆盖在代码树上的 SVG 图层。
- * @param {{methodId: string, direction: 'incoming'|'outgoing'} | null} focus
- *   当前聚焦的方法与方向；null 表示恢复全部线路的原始样式。
+ * @param {{ blockId: string, direction: 'incoming' | 'outgoing' } | null} focus
+ *   当前聚焦的内部块与方向；null 表示恢复全部线路的原始样式。
  */
 export function applyCallLineFocus(svg, focus) {
   svg.querySelectorAll('[data-call-line]').forEach((path) => {
     const focused = Boolean(focus) && (
       focus.direction === 'incoming'
-        ? path.dataset.targetMethodId === focus.methodId
-        : path.dataset.sourceMethodId === focus.methodId
+        ? path.dataset.targetBlockId === focus.blockId
+        : path.dataset.sourceBlockId === focus.blockId
     );
     path.classList.toggle('call-line--focused', focused);
     path.classList.toggle('call-line--dimmed', Boolean(focus) && !focused);
@@ -45,7 +51,8 @@ export function applyCallLineFocus(svg, focus) {
  *
  * @param {SVGElement} svg 覆盖在代码树上的 SVG 图层。
  * @param {Element} root 代码目录树根节点。
- * @param {Array<object>} calls 当前所有已展开来源方法的调用关系。
+ * @param {Array<{ id: string, sourceBlockId: string, sourceStepId: string, targetBlockId: string, kind: string, label: string }>} calls
+ *   当前所有已展开且可见的单目标绘制连线。
  */
 export function drawCallLines(svg, root, calls) {
   clearCallLines(svg, root);
@@ -61,7 +68,7 @@ export function drawCallLines(svg, root, calls) {
   }));
   const outerRight = { anchor: content.lastElementChild, outer: true };
   const routes = calls.map((call, index) => describeRoute(root, call, index, columnIndexes, corridors, outerRight));
-  const portGroups = groupBy(routes, (route) => `${route.call.targetMethodId}:${route.targetSide}`);
+  const portGroups = groupBy(routes, (route) => `${route.call.targetBlockId}:${route.targetSide}`);
   prepareTargetHeights(portGroups);
 
   // 2. 先数各条竖走廊需要的车道，再撑宽并重新读取画布上的真实坐标。
@@ -69,7 +76,7 @@ export function drawCallLines(svg, root, calls) {
   applyCorridorSpacing(root, preliminary.lanesByCorridor);
   const { contentBottom, lanesByCorridor } = measureVerticalLanes(svg, content, routes, portGroups);
 
-  // 3. 用竖车道的最终 X 坐标划分底部横向车道，然后绘制 SVG。
+  // 3. 用竖车道的最终 X 坐标划分底部横向车道，然后分层写入可见线、线身热区和箭头热区。
   const corridorX = new Map([...lanesByCorridor.keys()].map((corridor) => [
     corridor,
     toSvgRect(svg, corridor.anchor.getBoundingClientRect()).right + CORRIDOR_MARGIN,
@@ -92,11 +99,17 @@ export function drawCallLines(svg, root, calls) {
     root.style.setProperty('--route-bottom-gutter', `${corridorWidth(laneCount)}px`);
   }
 
-  svg.append(...routes.flatMap((route) => {
+  const elements = routes.map((route) => {
     const busLane = busLanes.get(route.call.id);
     const busY = busLane === undefined ? null : contentBottom + CORRIDOR_MARGIN + busLane * LANE_GAP;
     return buildCallElements(svg, route, busY);
-  }));
+  });
+  // 将箭头热区统一放到所有线身热区之上，避免邻近线身遮挡反向跳转点击。
+  svg.append(
+    ...elements.map(({ path }) => path),
+    ...elements.map(({ hitPath }) => hitPath),
+    ...elements.map(({ arrow }) => arrow),
+  );
 }
 
 /**
@@ -114,15 +127,15 @@ function findCorridorOwner(leftColumn, rightColumn) {
 
 /** 根据调用两端所在的列，为端口和竖走廊确定方向。 */
 function describeRoute(root, call, index, columnIndexes, corridors, outerRight) {
-  const sourceMethod = findByData(root, 'methodId', call.sourceMethodId);
-  const targetMethod = findByData(root, 'methodId', call.targetMethodId);
-  const sourceCall = findByData(sourceMethod, 'callId', call.id);
+  const sourceBlock = findByData(root, 'blockId', call.sourceBlockId);
+  const targetBlock = findByData(root, 'blockId', call.targetBlockId);
+  const sourceCall = findByData(sourceBlock, 'callId', call.id);
   const sourceStep = sourceCall?.closest('[data-step-id]');
-  const targetTitle = targetMethod?.querySelector('[data-method-target]');
-  const sourceColumn = columnIndexes.get(sourceMethod?.closest('[data-lane-column]'));
-  const targetColumn = columnIndexes.get(targetMethod?.closest('[data-lane-column]'));
+  const targetTitle = targetBlock?.querySelector('[data-block-target]');
+  const sourceColumn = columnIndexes.get(sourceBlock?.closest('[data-lane-column]'));
+  const targetColumn = columnIndexes.get(targetBlock?.closest('[data-lane-column]'));
   if (!sourceStep || !targetTitle || sourceColumn === undefined || targetColumn === undefined) {
-    throw new Error(`调用 ${call.id} 找不到来源行、目标方法或目录`);
+    throw new Error(`调用 ${call.id} 找不到来源行、目标内部块或目录`);
   }
 
   const sourceSide = targetColumn < sourceColumn ? 'left' : 'right';
@@ -218,27 +231,49 @@ function applyCorridorSpacing(root, lanesByCorridor) {
 function corridorWidth(laneCount) {
   return CORRIDOR_MARGIN * 2 + laneCount * LANE_GAP;
 }
-/** 根据端口和车道坐标创建三段或五段线，以及箭头点击区域。 */
+
+/**
+ * 根据端口和车道坐标创建可见折线、透明加宽点击路径和箭头反向跳转热区。
+ *
+ * @param {SVGElement} svg SVG 容器。
+ * @param {object} route 测量完成的路由对象。
+ * @param {number | null} busY 跨列总线 Y 坐标，相邻列直连时为 null。
+ * @returns {{ path: SVGPathElement, hitPath: SVGPathElement, arrow: SVGCircleElement }} 绘制元素组。
+ */
 function buildCallElements(svg, route, busY) {
+  // 1. 生成三段或五段正交路径及可见线条。
   const { sourceX, sourceY, targetX, targetY, sourceLaneX, targetLaneX } = route;
   const start = `M ${sourceX} ${sourceY} H ${sourceLaneX}`;
   const bus = busY === null ? '' : ` V ${busY} H ${targetLaneX}`;
+  const pathData = `${start}${bus} V ${targetY} H ${targetX}`;
+
   const path = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'path');
   const kind = route.call.kind;
   const tone = route.sourceStep.dataset.tone === 'error' ? 'error' : kind === 'bridge' ? 'bridge' : 'normal';
-  path.setAttribute('d', `${start}${bus} V ${targetY} H ${targetX}`);
+  path.setAttribute('d', pathData);
   path.classList.add('call-line', `call-line--${kind}`, `call-line--${tone}`);
   path.setAttribute('data-call-line', '');
   path.setAttribute('data-call-id', route.call.id);
-  path.setAttribute('data-source-method-id', route.call.sourceMethodId);
-  path.setAttribute('data-target-method-id', route.call.targetMethodId);
+  path.setAttribute('data-source-block-id', route.call.sourceBlockId);
+  path.setAttribute('data-source-step-id', route.call.sourceStepId);
+  path.setAttribute('data-target-block-id', route.call.targetBlockId);
   path.setAttribute('data-tone', tone);
   path.setAttribute('marker-end', `url(#arrow-${tone})`);
 
-  const title = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'title');
-  title.textContent = route.call.label;
-  path.append(title);
+  // 2. 生成同路径透明加宽热区，方便用户直接点击细线正向跳转到目标块。
+  const hitPath = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'path');
+  hitPath.setAttribute('d', pathData);
+  hitPath.setAttribute('class', 'call-line-hit');
+  hitPath.setAttribute('data-call-line-hit', '');
+  hitPath.setAttribute('data-call-id', route.call.id);
+  hitPath.setAttribute('data-source-block-id', route.call.sourceBlockId);
+  hitPath.setAttribute('data-source-step-id', route.call.sourceStepId);
+  hitPath.setAttribute('data-target-block-id', route.call.targetBlockId);
+  const hitTitle = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'title');
+  hitTitle.textContent = `点击跳转目标：${route.call.label}`;
+  hitPath.append(hitTitle);
 
+  // 3. 在目标箭头位置创建反向追溯热区。
   const arrow = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'circle');
   const arrowOffset = route.targetSide === 'left' ? -8 : 8;
   arrow.setAttribute('class', 'call-arrow-hit');
@@ -246,9 +281,15 @@ function buildCallElements(svg, route, busY) {
   arrow.setAttribute('cy', route.targetY);
   arrow.setAttribute('r', '10');
   arrow.setAttribute('data-call-arrow', '');
-  arrow.setAttribute('data-source-method-id', route.call.sourceMethodId);
-  arrow.setAttribute('data-target-method-id', route.call.targetMethodId);
-  return [path, arrow];
+  arrow.setAttribute('data-call-id', route.call.id);
+  arrow.setAttribute('data-source-block-id', route.call.sourceBlockId);
+  arrow.setAttribute('data-source-step-id', route.call.sourceStepId);
+  arrow.setAttribute('data-target-block-id', route.call.targetBlockId);
+  const arrowTitle = svg.ownerDocument.createElementNS(SVG_NAMESPACE, 'title');
+  arrowTitle.textContent = `点击返回来源步骤：${route.call.label}`;
+  arrow.append(arrowTitle);
+
+  return { path, hitPath, arrow };
 }
 
 function resetDynamicLayout(root) {
@@ -257,7 +298,7 @@ function resetDynamicLayout(root) {
   });
   root.style.removeProperty('--route-right-gutter');
   root.style.removeProperty('--route-bottom-gutter');
-  root.querySelectorAll('[data-method-target]').forEach((title) => {
+  root.querySelectorAll('[data-block-target]').forEach((title) => {
     title.style.removeProperty('min-height');
   });
 }

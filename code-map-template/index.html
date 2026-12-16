@@ -10,7 +10,7 @@
     <header class="page-header">
       <div class="intro-copy">
         <h1 id="map-title"></h1>
-        <p id="map-subtitle" hidden></p>
+        <p id="map-description" hidden></p>
       </div>
 
       <div class="canvas-controls" role="group" aria-label="画布缩放控件">
@@ -23,18 +23,37 @@
         <li><span class="legend-swatch legend-swatch--root"></span>顶层目录</li>
         <li><span class="legend-swatch legend-swatch--directory"></span>子目录</li>
         <li><span class="legend-swatch legend-swatch--file"></span>文件</li>
-        <li><span class="legend-swatch legend-swatch--method"></span>方法</li>
+        <li><span class="legend-swatch legend-swatch--block"></span>内部块（方法 / 顶层代码）</li>
         <li><span class="legend-line"></span>确定调用</li>
         <li><span class="legend-line legend-line--conditional"></span>条件调用</li>
         <li><span class="legend-line legend-line--error"></span>异常路径</li>
         <li><span class="legend-line legend-line--bridge"></span>异步 / 框架解耦</li>
       </ul>
 
-      <p class="usage-hint">点击方法展开详情，使用“查看入线 / 查看出线”聚焦当前已绘制的调用线；点击逻辑中的方法名可跳转到目标，点击箭头可反向追溯来源，按 Esc 返回跳转前的方法。所有已展开方法都会保留调用线；普通滚轮上下移动画布，Alt + 滚轮缩放。</p>
+      <p class="usage-hint">点击内部块展开详情，多实现接口可在步骤内展开后选择具体实现；点击调用名或连线可跳转到目标块，点击目标箭头可反向定位到来源步骤，按 Esc 返回上一位置。点击卡片底部“查看源码”可在右侧栏核对源码；普通滚轮上下移动画布，Alt + 滚轮缩放。</p>
     </header>
 
     <aside id="error-panel" role="alert" aria-live="assertive" hidden></aside>
-    <main id="app" class="canvas-viewport" aria-label="功能代码结构图"></main>
+
+    <div class="workspace-shell">
+      <main id="app" class="canvas-viewport" aria-label="功能代码结构图"></main>
+
+      <aside id="source-panel" class="source-panel" aria-label="源码侧栏" hidden>
+        <header class="source-panel-header">
+          <div class="source-panel-meta">
+            <h2 id="source-panel-title" class="source-panel-title"></h2>
+            <code id="source-panel-path" class="source-panel-path"></code>
+          </div>
+          <button
+            id="source-panel-close"
+            class="source-panel-close"
+            type="button"
+            aria-label="关闭源码侧栏"
+          >×</button>
+        </header>
+        <div id="source-panel-content" class="source-panel-content"></div>
+      </aside>
+    </div>
 
     <noscript>此页面需要启用 JavaScript 才能显示交互式代码结构图。</noscript>
     <script type="module" src="./src/main.js"></script>
