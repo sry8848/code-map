@@ -195,7 +195,7 @@ function readExplanations(
       errors.push({ blockId, filePath, code: "invalid-explanation", details });
       continue;
     }
-    included.set(blockId, { block, explanation, sources, edges, entry, defaultExpanded });
+    included.set(blockId, { block, explanation: explanation as BlockExplanation, sources, edges, entry, defaultExpanded });
   }
   return { included, errors };
 }
@@ -209,19 +209,19 @@ function toMapBlock({ block, sources, entry, defaultExpanded, explanation }: Exp
     ...(kind === "method" ? { input, output } : {}),
     source: { path: filePath, segments: ranges.map((range, index) => ({ range, text: sources[index] })) },
     steps: steps.map(({ text, tone, startLine, endLine }, index) => ({
-      id: stepId(blockId, index + 1), text, tone, startLine: startLine!, endLine: endLine!,
+      id: stepId(blockId, index + 1), text, tone, startLine, endLine,
     })),
   };
 }
 
-/** 按项目相对路径构建目录树，并输出目录与文件数组。 */
+/** 按入选块的项目相对路径输出真实目录与文件数组，保留路径对应的说明。 */
 function buildDirectories(
   selected: ExplainedBlock[],
   spec: BuildInput,
 ): Pick<MapData, "directories" | "files"> {
   // 1. 将入选文件按路径排序并挂到对应目录节点。
   const filePaths = [...new Set(selected.map(({ block }) => block.filePath))].sort();
-  let root: DirectoryNode = { name: "", path: "", files: [], children: new Map() };
+  const root: DirectoryNode = { name: "", path: "", files: [], children: new Map() };
   for (const filePath of filePaths) {
     let node = root;
     for (const name of filePath.split("/").slice(0, -1)) {
@@ -236,38 +236,12 @@ function buildDirectories(
     node.files.push(filePath);
   }
 
-  // 2. 压缩单链，文件集中在同一个子目录时使用该目录的父级作根。
-  root = compressDirectory(root);
-  // 单目录地图也需要一个展示子目录，项目根已有文件时直接使用根节点。
-  if (root.path && root.files.length > 0 && root.children.size === 0) {
-    const name = posix.basename(root.path);
-    const parentPath = posix.dirname(root.path);
-    root = {
-      name: parentPath, path: parentPath, files: [],
-      children: new Map([[name, { ...root, name }]]),
-    };
-  }
-
-  // 3. 按目录树输出节点及其关联的文件。
+  // 2. 从项目根目录开始输出每一级目录及其关联的文件。
+  // 前端根据完整路径决定如何归组展示。
   const directories: MapData["directories"] = [];
   const files: MapData["files"] = [];
   appendDirectory(root, null, spec, directories, files);
   return { directories, files };
-}
-
-/** 自底向上合并没有文件、仅有一个子目录的节点。 */
-function compressDirectory(node: DirectoryNode): DirectoryNode {
-  // 1. 先压缩每个子目录。
-  for (const [name, child] of node.children) {
-    node.children.set(name, compressDirectory(child));
-  }
-
-  // 2. 合并空壳目录与唯一子节点。
-  if (node.files.length === 0 && node.children.size === 1) {
-    const [child] = node.children.values();
-    return { ...child, name: node.name ? `${node.name}/${child.name}` : child.name };
-  }
-  return node;
 }
 
 /** 写入当前目录及其文件，再递归写入挂在其下的目录。 */
@@ -329,30 +303,41 @@ function resolveOverrides(
   return targetsByEdge;
 }
 
-/** 为静态调用确定图内目标，按入选实现的数量决定是否需要接口分支。 */
+/** 根据静态目标和入选块返回图内目标，按入选实现的数量决定是否需要接口分支。 */
 function getStaticTargets(
   store: BlockGraphStore,
   included: ReadonlyMap<string, ExplainedBlock>,
   calleeBlockId: string,
 ): CallTarget[] {
-  // 1. 沿实现关系找到入选块，去掉同一实现的重复路径。
-  const reachable = new Set([calleeBlockId]);
-  for (const blockId of reachable) {
-    for (const { implMethodId } of store.getImplementationsOfBase(blockId)) reachable.add(implMethodId);
+  // 1. 保留有方法体的静态目标，只有明确的无方法体声明才查找实现。
+  const base = included.get(calleeBlockId)?.block ?? store.getBlockById(calleeBlockId);
+  if (!base) return [];
+  // 具体目标代表源码中的调用落点，否则 super.save() 可能连回调用方自身。
+  if (base.hasBody !== false) {
+    return included.has(calleeBlockId) ? [{ kind: "block", blockId: calleeBlockId }] : [];
   }
-  reachable.delete(calleeBlockId);
-  const implementationBlockIds = [...reachable].filter((blockId) => included.has(blockId));
 
-  // 2. 多个候选实现共用一个轻量接口目标，单个候选实现直接成为目标。
+  // 2. 穿过无方法体的声明，收集每条路径遇到的第一个实现。
+  const declarations = new Set([calleeBlockId]);
+  const implementations = new Set<string>();
+  for (const declarationId of declarations) {
+    for (const { implMethodId } of store.getImplementationsOfBase(declarationId)) {
+      const implementation = included.get(implMethodId)?.block ?? store.getBlockById(implMethodId);
+      if (implementation?.hasBody === false) declarations.add(implMethodId);
+      else if (included.has(implMethodId)) implementations.add(implMethodId);
+    }
+  }
+  const implementationBlockIds = [...implementations];
+
+  // 3. 多个入选实现共用接口分支，单个实现直接连接，无入选实现时保留入选声明。
   if (implementationBlockIds.length > 1) {
-    const base = store.getBlockById(calleeBlockId)!;
     return [{ kind: "interface", blockId: calleeBlockId, name: base.name, signature: base.signature, implementationBlockIds }];
   }
   const blockId = implementationBlockIds[0] ?? calleeBlockId;
   return included.has(blockId) ? [{ kind: "block", blockId }] : [];
 }
 
-/** 根据步骤绑定生成静态连线，并拼接本图单独声明的桥接。 */
+/** 根据入选块和本图的关系配置生成连线，并报告没有绑定步骤的图内静态调用。 */
 function buildCalls(
   store: BlockGraphStore,
   spec: BuildInput,
@@ -362,6 +347,8 @@ function buildCalls(
   const calls: MapData["calls"] = [];
   const warnings: MapData["warnings"] = [];
   const staticTargets = new Map<string, CallTarget[]>();
+  // 记录已输出的源步骤和目标块，供桥接去重使用。
+  const connectedSteps = new Set<string>();
 
   for (const { block, edges, explanation } of included.values()) {
     // 1. 为当前块建立静态调用编号到步骤的索引。
@@ -395,12 +382,16 @@ function buildCalls(
           id: `call:${JSON.stringify([sourceBlockId, edgeIndex, target.blockId])}`,
           sourceBlockId, target, ...binding, callSite: { ...site, line },
         });
+        const targetBlockIds = target.kind === "block" ? [target.blockId] : target.implementationBlockIds;
+        for (const targetBlockId of targetBlockIds) {
+          connectedSteps.add(JSON.stringify([binding.sourceStepId, targetBlockId]));
+        }
       }
     }
   }
 
-  // 3. 添加桥接。一个源步骤到同一目标只展示一条桥接关系。
-  const bridgeIds = new Set<string>();
+  // 3. 校验桥接输入，仅在同一源步骤到目标块还没有连线时添加桥接。
+  // 多个静态调用点可能连到同一目标，每条静态连线都要保留自己的源码位置。
   for (const [index, bridge] of (spec.bridges ?? []).entries()) {
     const field = `build.bridges[${index}]`;
     const source = included.get(bridge?.sourceBlockId);
@@ -414,11 +405,13 @@ function buildCalls(
     if (!nonEmpty(label) || (tag !== undefined && !nonEmpty(tag))) {
       throw new Error(`${field}.label and any provided tag must be non-empty strings.`);
     }
-    const id = `bridge:${JSON.stringify([sourceBlockId, sourceStepIndex, targetBlockId])}`;
-    if (bridgeIds.has(id)) continue;
-    bridgeIds.add(id);
+    const sourceStepId = stepId(sourceBlockId, sourceStepIndex);
+    const connection = JSON.stringify([sourceStepId, targetBlockId]);
+    if (connectedSteps.has(connection)) continue;
+    connectedSteps.add(connection);
     calls.push({
-      id, sourceBlockId, sourceStepId: stepId(sourceBlockId, sourceStepIndex),
+      id: `bridge:${JSON.stringify([sourceBlockId, sourceStepIndex, targetBlockId])}`,
+      sourceBlockId, sourceStepId,
       target: { kind: "block", blockId: targetBlockId }, kind: "bridge", label, tag,
     });
   }

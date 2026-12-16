@@ -10,7 +10,7 @@ import { BlockGraphStore, resolveDefaultDbPath } from "../storage/sqlite-store.j
 
 export { extractMethodGraph } from "../analyzers/java/scip-extractor.js";
 export { generateScipIndex, getLanguageAnalyzer, resolveDefaultScipPath, type SupportedLanguage } from "../analyzers/index.js";
-export { ExplainService, MAX_IO_FIELD_DEPTH, validateBlockExplanation } from "../explain/explain-service.js";
+export { ExplainService, validateBlockExplanation } from "../explain/explain-service.js";
 export { BlockGraphQueryService } from "../graph/query-service.js";
 export { buildMapData, resolveDefaultTemplateDir, writeMapOutput, type BuildInput, type MapData } from "../map/map-builder.js";
 export { BlockGraphStore, resolveDefaultDbPath } from "../storage/sqlite-store.js";

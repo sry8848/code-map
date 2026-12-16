@@ -217,14 +217,23 @@ test("Stage 2 unit: savenode persists nested explanation and reports unbound cal
   }
 });
 
-test("Stage 2 unit: save reports exact field-path errors for invalid schema, edgeIndex, depth > 3, digest mismatch, and saves valid items in the same batch", () => {
+test("Stage 2 unit: saves nested DTO fields and reports precise errors for invalid fields, steps, calls and digests", () => {
   const fx = setupFixture();
   try {
     const svc = new ExplainService(fx.store, fx.dir);
 
     const validValidateExp = {
       meaning: "校验 SKU 参数不能为空",
-      input: { summary: "待校验 SKU" },
+      input: {
+        summary: "待校验 SKU",
+        items: [{
+          name: "order", desc: "订单", fields: [{
+            name: "line", desc: "订单行", fields: [{
+              name: "product", desc: "商品", fields: [{ name: "sku", desc: "商品编号" }],
+            }],
+          }],
+        }],
+      },
       output: { summary: "无返回值；为空时抛出 IllegalArgumentException" },
       steps: [{ text: "1. 判空并抛出非法参数异常。", tone: "error", startLine: 8, endLine: 8 }],
     };
@@ -233,7 +242,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
       meaning: "   ",
       input: { summary: "" },
       output: {
-        summary: "超过 3 层嵌套测试",
+        summary: "嵌套 DTO 包含非法字段",
         items: [
           {
             name: "level1",
@@ -246,7 +255,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
                   {
                     name: "level3",
                     desc: "第3层",
-                    fields: [{ name: "level4", desc: "第4层非法" }],
+                    fields: [{ name: "level4", desc: "" }],
                   },
                 ],
               },
@@ -264,6 +273,7 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
             { edgeIndex: 9, kind: "bridge", label: "越界编号" },
           ],
         },
+        { text: "遗漏步骤结束行", tone: "normal", startLine: 4 },
       ],
     };
 
@@ -282,16 +292,17 @@ test("Stage 2 unit: save reports exact field-path errors for invalid schema, edg
     assert.match(joined, /digest.*match/i);
     assert.match(joined, /meaning/);
     assert.match(joined, /input\.summary/);
-    assert.match(joined, /output\.items\[0\]\.fields\[0\]\.fields\[0\]\.fields.*max nesting depth/i);
+    assert.match(joined, /output\.items\[0\]\.fields\[0\]\.fields\[0\]\.fields\[0\]\.desc/);
     assert.match(joined, /steps\[0\]\.tone/);
     assert.match(joined, /steps\[0\].*within one source range/);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.edgeIndex.*duplicate/i);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.kind/);
     assert.match(joined, /steps\[0\]\.calls\[1\]\.label/);
     assert.match(joined, /steps\[0\]\.calls\[2\]\.edgeIndex.*no static call/i);
+    assert.match(joined, /steps\[1\].*startLine and endLine/);
 
     // 确认 validate 确实已存入 SQLite，而 create 未写入脏数据
-    assert.ok(fx.store.getExplanation(fx.store.getBlockById(fx.idValidate)));
+    assert.deepEqual(fx.store.getExplanation(fx.store.getBlockById(fx.idValidate)), validValidateExp);
     assert.equal(fx.store.getExplanation(fx.store.getBlockById(fx.idCreate)), null);
   } finally {
     fx.store.close();

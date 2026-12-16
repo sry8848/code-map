@@ -2,7 +2,6 @@ import type { BlockNode, CallEdge } from "../contracts/block-graph.js";
 import { containsStepLines, readFreshBlockSources } from "../graph/block-source.js";
 import type { BlockGraphStore } from "../storage/sqlite-store.js";
 
-export const MAX_IO_FIELD_DEPTH = 3;
 export const VALID_STEP_TONES = ["normal", "condition", "loop", "finally", "error"] as const;
 export const VALID_CALL_KINDS = ["certain", "conditional"] as const;
 
@@ -32,9 +31,9 @@ export interface StepCallBinding {
 }
 
 export interface BlockExplanationStep {
-  /** 从 1 开始的文件绝对行号，首尾均包含。旧缓存可能缺少位置。 */
-  startLine?: number;
-  endLine?: number;
+  /** 从 1 开始的文件绝对行号，首尾均包含。 */
+  startLine: number;
+  endLine: number;
   text: string;
   tone: StepTone;
   calls?: StepCallBinding[];
@@ -190,22 +189,21 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+/** 校验输入或输出的摘要，把结构错误按字段路径追加到 errors。 */
 function validateIoSection(value: unknown, path: string, errors: string[]): void {
   if (!isObject(value)) {
     errors.push(`${path}: must be an object with "summary" and optional "items"`);
     return;
   }
   if (!isNonEmptyString(value.summary)) errors.push(`${path}.summary: must be a non-empty string`);
-  if (value.items !== undefined) validateIoFields(value.items, `${path}.items`, 1, errors);
+  if (value.items !== undefined) validateIoFields(value.items, `${path}.items`, errors);
 }
 
-function validateIoFields(items: unknown, path: string, depth: number, errors: string[]): void {
+/** 从指定路径递归校验 DTO 字段，把每一层的结构错误追加到 errors。 */
+function validateIoFields(items: unknown, path: string, errors: string[]): void {
+  // 1. 字段列表和列表中的每个字段都需要符合相同的结构。
   if (!Array.isArray(items)) {
     errors.push(`${path}: must be an array`);
-    return;
-  }
-  if (depth > MAX_IO_FIELD_DEPTH) {
-    if (items.length > 0) errors.push(`${path}: exceeds max nesting depth of ${MAX_IO_FIELD_DEPTH}`);
     return;
   }
   items.forEach((entry, idx) => {
@@ -219,7 +217,8 @@ function validateIoFields(items: unknown, path: string, depth: number, errors: s
       errors.push(`${itemPath}.type: when provided, must be a non-empty string`);
     }
     if (!isNonEmptyString(entry.desc)) errors.push(`${itemPath}.desc: must be a non-empty string`);
-    if (entry.fields !== undefined) validateIoFields(entry.fields, `${itemPath}.fields`, depth + 1, errors);
+    // 2. 沿字段的子列表继续校验，子字段的错误保留完整路径。
+    if (entry.fields !== undefined) validateIoFields(entry.fields, `${itemPath}.fields`, errors);
   });
 }
 

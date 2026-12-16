@@ -1,5 +1,5 @@
 import { containsStepLines } from "../graph/block-source.js";
-import type { BlockExplanation } from "../explain/explain-service.js";
+import type { BlockExplanation, BlockExplanationStep } from "../explain/explain-service.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { and, count, desc, eq, getTableColumns, isNotNull, or, sql, type SQLWrapper } from "drizzle-orm";
@@ -40,6 +40,11 @@ export interface StoredBlock extends BlockNode {
   cached: boolean;
   meaning: string | null;
 }
+
+/** 已有缓存的步骤可能没有行号。读出时保留原内容，由 build 报告缺失的位置。 */
+type StoredExplanation = Omit<BlockExplanation, "steps"> & {
+  steps: Array<BlockExplanationStep | Omit<BlockExplanationStep, "startLine" | "endLine">>;
+};
 
 // 概要查询只判断解释是否存在，不加载整段 JSON。
 const { explanation, ...blockColumns } = getTableColumns(blocks);
@@ -107,16 +112,13 @@ export class BlockGraphStore {
   saveExplanation(block: BlockNode, explanation: BlockExplanation): void {
     // 1. AI 使用从 1 开始的文件行号，片段范围从 0 开始。
     const steps = explanation.steps.map(({ startLine, endLine, text, tone, calls }) => {
-      const step = { text, tone, calls };
-      if (startLine === undefined && endLine === undefined) return step;
-      if (typeof startLine !== "number" || typeof endLine !== "number" ||
-          !Number.isInteger(startLine) || !Number.isInteger(endLine)) {
+      if (!Number.isInteger(startLine) || !Number.isInteger(endLine)) {
         throw new RangeError("Step startLine and endLine must both be integers.");
       }
       const rangeIndex = block.ranges.findIndex((range) => containsStepLines(range, startLine, endLine));
       if (rangeIndex < 0) throw new RangeError(`Step lines ${startLine}-${endLine} must be within one source range.`);
       const firstLine = block.ranges[rangeIndex].startLine + 1;
-      return { ...step, rangeIndex, startOffset: startLine - firstLine, endOffset: endLine - firstLine };
+      return { text, tone, calls, rangeIndex, startOffset: startLine - firstLine, endOffset: endLine - firstLine };
     });
     // 2. 只允许更新对应块的当前版本。
     const update = this.db.update(blocks).set({ explanation: { ...explanation, steps } })
@@ -125,7 +127,7 @@ export class BlockGraphStore {
   }
 
   /** 读取当前块的解释，根据最新片段位置恢复文件行号。 */
-  getExplanation(block: BlockNode): BlockExplanation | null {
+  getExplanation(block: BlockNode): StoredExplanation | null {
     // 1. 只加载匹配当前指纹的解释。
     const cached = this.db.select({ explanation }).from(blocks)
       .where(and(eq(blocks.blockId, block.blockId), eq(blocks.digest, block.digest))).get()?.explanation;
